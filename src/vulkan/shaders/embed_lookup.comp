@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbedW { uint embed_w[]; };
+layout(set = 0, binding = 1) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint out_f16[]; };
+
+layout(push_constant) uniform Params {
+    uint T;
+    uint E;
+} p;
+
+void main() {
+    uint e2 = p.E >> 1;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.T * e2) return;
+    uint t = gid / e2;
+    uint c = gid - t * e2;
+    uint tok = ids[t];
+    out_f16[gid] = embed_w[tok * e2 + c];
+}

@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wgu { float wgu[]; };
+layout(set = 0, binding = 1) writeonly buffer OutF16 { uint out_f16[]; };
+
+layout(push_constant) uniform Params {
+    uint T;
+    uint FFN;
+} p;
+
+float exact_erf(float x) {
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = t * (0.254829592
+        + t * (-0.284496736
+        + t * (1.421413741
+        + t * (-1.453152027
+        + t * 1.061405429))));
+    float y = 1.0 - poly * exp(-ax * ax);
+    return (x < 0.0) ? -y : y;
+}
+
+float gelu_exact(float g) {
+    return 0.5 * g * (1.0 + exact_erf(g * 0.7071067811865475));
+}
+
+void main() {
+    uint ffn2 = p.FFN >> 1;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.T * ffn2) return;
+
+    uint t = gid / ffn2;
+    uint c2 = gid - t * ffn2;
+    uint c0 = c2 * 2u;
+    uint c1 = c0 + 1u;
+    uint base = t * (2u * p.FFN);
+
+    float y0 = gelu_exact(wgu[base + c0]) * wgu[base + p.FFN + c0];
+    float y1 = gelu_exact(wgu[base + c1]) * wgu[base + p.FFN + c1];
+    out_f16[gid] = packHalf2x16(vec2(y0, y1));
+}

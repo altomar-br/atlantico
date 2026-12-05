@@ -1,0 +1,23 @@
+name: rt
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup component add rustfmt
+      - name: Format
+        run: cargo fmt -- --check
+      - name: Unit tests
+        run: cargo test --lib
+      - name: Fast integration tests
+        run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity

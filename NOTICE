@@ -1,0 +1,14 @@
+Atlântico runtime
+Copyright 2026 Rodrigo Cavalcanti / Altomar
+
+Licensed under the Apache License, Version 2.0. Full text in LICENSE-RUNTIME.
+
+This product includes software developed by the Rust Project Developers:
+
+unicode-normalization 0.1.26
+License: (MIT OR Apache-2.0) AND Unicode-3.0
+Copyright (c) 2015 The Rust Project Developers
+Unicode data files: Copyright © 1991-2023 Unicode, Inc., Unicode License V3
+
+Full texts: licenses/unicode-normalization-MIT.txt and
+licenses/unicode-normalization-Unicode-3.0.txt.

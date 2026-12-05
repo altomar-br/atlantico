@@ -1,0 +1,71 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Xn { float xn[]; };
+layout(set = 0, binding = 1) readonly buffer CuSeqlens { uint cu_seqlens[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float out_f32[]; };
+
+layout(push_constant) uniform Params {
+    uint B;
+    uint H;
+    uint dim;
+} p;
+
+shared float mean_buf[1024];
+shared float sdata[256];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= p.B) return;
+
+    uint s = cu_seqlens[b];
+    uint e = cu_seqlens[b + 1u];
+    if (e - s > 2u) {
+        s += 1u;
+        e -= 1u;
+    }
+    float inv = 1.0 / float(e - s);
+
+    float ss = 0.0;
+    for (uint j = tid; j < p.H; j += 256u) {
+        float acc = 0.0;
+        for (uint t = s; t < e; ++t) {
+            acc += xn[t * p.H + j];
+        }
+        float v = acc * inv;
+        mean_buf[j] = v;
+        ss += v * v;
+    }
+    sdata[tid] = ss;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (tid < k) sdata[tid] += sdata[tid + k];
+        barrier();
+    }
+
+    float inv_norm = 1.0 / max(sqrt(sdata[0]), 1e-12);
+    float ss_mrl = 0.0;
+    for (uint j = tid; j < p.H; j += 256u) {
+        float v = mean_buf[j] * inv_norm;
+        mean_buf[j] = v;
+        if (j < p.dim) ss_mrl += v * v;
+    }
+
+    if (p.dim < p.H) {
+        sdata[tid] = ss_mrl;
+        barrier();
+        for (uint k = 128u; k > 0u; k >>= 1u) {
+            if (tid < k) sdata[tid] += sdata[tid + k];
+            barrier();
+        }
+        float inv_mrl = 1.0 / max(sqrt(sdata[0]), 1e-12);
+        for (uint j = tid; j < p.dim; j += 256u) {
+            out_f32[b * p.dim + j] = mean_buf[j] * inv_mrl;
+        }
+    } else {
+        for (uint j = tid; j < p.dim; j += 256u) {
+            out_f32[b * p.dim + j] = mean_buf[j];
+        }
+    }
+}

@@ -1,0 +1,65 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer Pos { uint pos[]; };
+layout(set = 0, binding = 2) readonly buffer CosTbl { float cos_tbl[]; };
+layout(set = 0, binding = 3) readonly buffer SinTbl { float sin_tbl[]; };
+layout(set = 0, binding = 4) writeonly buffer Qhm { uint q_hm[]; };
+layout(set = 0, binding = 5) writeonly buffer Khm { uint k_hm[]; };
+layout(set = 0, binding = 6) writeonly buffer Vhm { uint v_hm[]; };
+
+layout(push_constant) uniform Params {
+    uint T;
+    uint num_heads;
+    uint head_dim;
+} p;
+
+void main() {
+    // Cada thread grava 2 pares empacotados (j0, j1) e (j0+half, j1+half) -> zero corrida em uint
+    uint half_hd = p.head_dim >> 1;
+    uint quarter_hd = half_hd >> 1;
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.T * p.num_heads * quarter_hd;
+    if (gid >= total) return;
+
+    uint q = gid % quarter_hd;
+    uint tmp = gid / quarter_hd;
+    uint head = tmp % p.num_heads;
+    uint t = tmp / p.num_heads;
+
+    uint j0 = q * 2u;
+    uint j1 = j0 + 1u;
+    uint pos_t = pos[t];
+    float c0 = cos_tbl[pos_t * half_hd + j0];
+    float s0 = sin_tbl[pos_t * half_hd + j0];
+    float c1 = cos_tbl[pos_t * half_hd + j1];
+    float s1 = sin_tbl[pos_t * half_hd + j1];
+
+    uint H = p.num_heads * p.head_dim;
+    uint src = t * (3u * H) + head * p.head_dim;
+
+    float qa0 = qkv[src + j0];
+    float qa1 = qkv[src + j1];
+    float qb0 = qkv[src + half_hd + j0];
+    float qb1 = qkv[src + half_hd + j1];
+
+    float ka0 = qkv[src + H + j0];
+    float ka1 = qkv[src + H + j1];
+    float kb0 = qkv[src + H + half_hd + j0];
+    float kb1 = qkv[src + H + half_hd + j1];
+
+    float va0 = qkv[src + 2u * H + j0];
+    float va1 = qkv[src + 2u * H + j1];
+    float vb0 = qkv[src + 2u * H + half_hd + j0];
+    float vb1 = qkv[src + 2u * H + half_hd + j1];
+
+    uint hd2 = p.head_dim >> 1;
+    uint dst_u = (head * p.T + t) * hd2;
+    q_hm[dst_u + q] = packHalf2x16(vec2(qa0 * c0 - qb0 * s0, qa1 * c1 - qb1 * s1));
+    q_hm[dst_u + quarter_hd + q] = packHalf2x16(vec2(qa0 * s0 + qb0 * c0, qa1 * s1 + qb1 * c1));
+    k_hm[dst_u + q] = packHalf2x16(vec2(ka0 * c0 - kb0 * s0, ka1 * c1 - kb1 * s1));
+    k_hm[dst_u + quarter_hd + q] = packHalf2x16(vec2(ka0 * s0 + kb0 * c0, ka1 * s1 + kb1 * c1));
+    v_hm[dst_u + q] = packHalf2x16(vec2(va0, va1));
+    v_hm[dst_u + quarter_hd + q] = packHalf2x16(vec2(vb0, vb1));
+}

@@ -1,0 +1,22 @@
+[package]
+name = "atlantico"
+version = "0.1.0"
+edition = "2021"
+description = "Atlantico runtime: inference engine for Altomar embedding models"
+license = "Apache-2.0"
+
+[lib]
+name = "atlantico"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "atlantico"
+path = "src/main.rs"
+
+[dependencies]
+unicode-normalization = "0.1.26"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,116 @@
+/* atlantico.h - C ABI minima do motor de inferencia atlantico (ABI v1).
+ *
+ * Licenca: mesmo repositorio atlantico.
+ * Todos os textos sao UTF-8 terminados em '\0'. Os buffers de saida sao alocados pelo chamador.
+ */
+
+#ifndef ATLANTICO_RT_H
+#define ATLANTICO_RT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ATLANTICO_RT_ABI_VERSION 1u
+
+typedef enum atlantico_dtype_t {
+    ATLANTICO_DTYPE_F32 = 0,
+    ATLANTICO_DTYPE_F16 = 1,
+    ATLANTICO_DTYPE_Q8_0 = 2
+} atlantico_dtype_t;
+
+typedef enum atlantico_device_t {
+    ATLANTICO_DEVICE_AUTO = 0,
+    ATLANTICO_DEVICE_CPU = 1,
+    ATLANTICO_DEVICE_METAL = 2,
+    ATLANTICO_DEVICE_VULKAN = 3
+} atlantico_device_t;
+
+typedef enum atlantico_status_t {
+    ATLANTICO_OK = 0,
+    ATLANTICO_ERR_NULL = 1,
+    ATLANTICO_ERR_INVALID_ARG = 2,
+    ATLANTICO_ERR_LOAD = 3,
+    ATLANTICO_ERR_RUNTIME = 4,
+    ATLANTICO_ERR_BUFFER_TOO_SMALL = 5,
+    ATLANTICO_ERR_PANIC = 6
+} atlantico_status_t;
+
+typedef struct atlantico_handle atlantico_handle_t;
+
+/* Versao da C ABI compilada na biblioteca. */
+uint32_t atlantico_abi_version(void);
+
+/* Ultima mensagem de erro da thread atual (string UTF-8 estatica/thread-local; "" se sem erro). */
+const char *atlantico_last_error(void);
+
+/* Carrega um diretorio exportado (`config.json` + `model.safetensors`).
+ * - dtype: ATLANTICO_DTYPE_F32 (0), ATLANTICO_DTYPE_F16 (1) ou ATLANTICO_DTYPE_Q8_0 (2).
+ * - threads: 0 detecta automaticamente todos os nucleos da CPU.
+ * Retorna NULL em caso de erro (consulte `atlantico_last_error()`).
+ */
+atlantico_handle_t *atlantico_load(const char *model_dir, uint32_t dtype, uint32_t threads);
+
+/* Variante com selecao de backend (`ATLANTICO_DEVICE_AUTO`, `CPU`, `METAL` ou `VULKAN`).
+ * Em macOS com link estatico (`libatlantico.a`), linke tambem `-framework Metal -framework Foundation`.
+ */
+atlantico_handle_t *atlantico_load_ex(
+    const char *model_dir,
+    uint32_t dtype,
+    uint32_t threads,
+    uint32_t device
+);
+
+/* Libera o handle (aceita NULL). */
+void atlantico_free(atlantico_handle_t *handle);
+
+/* Metadados do modelo carregado (retornam 0 / "" se handle == NULL). */
+uint32_t atlantico_hidden_size(const atlantico_handle_t *handle);
+uint32_t atlantico_max_seq_len(const atlantico_handle_t *handle);
+uint32_t atlantico_has_rerank_head(const atlantico_handle_t *handle);
+uint64_t atlantico_weight_bytes(const atlantico_handle_t *handle);
+const char *atlantico_device_name(const atlantico_handle_t *handle);
+
+/* Gera embeddings `mean + L2` para `n_texts` strings UTF-8.
+ * - mrl_dim: 0 usa `hidden_size` completo; caso contrario valida dimensao Matryoshka (ex.: 512, 256, 128).
+ * - max_len: 0 usa `max_seq_len` do modelo (8192).
+ * - out_buf: buffer de `float` alocado pelo chamador com capacidade `out_cap >= n_texts * dim`.
+ * - out_total_tokens: opcional (pode ser NULL), recebe total de tokens processados.
+ * Retorna `ATLANTICO_OK` (0) ou codigo `atlantico_status_t`.
+ */
+int32_t atlantico_embed_batch(
+    const atlantico_handle_t *handle,
+    const char *const *texts,
+    size_t n_texts,
+    uint32_t mrl_dim,
+    uint32_t max_len,
+    float *out_buf,
+    size_t out_cap,
+    uint64_t *out_total_tokens
+);
+
+/* Calcula scores de rerank (`[CLS]` + `rerank_head`) de `n_docs` documentos para uma `query`.
+ * - max_len: 0 usa `max_seq_len` do modelo (8192).
+ * - out_scores: buffer de `float` com capacidade `out_cap >= n_docs` (mesma ordem de `docs`).
+ * - out_total_tokens: opcional (pode ser NULL), recebe total de tokens processados.
+ * Retorna `ATLANTICO_OK` (0) ou codigo `atlantico_status_t`.
+ */
+int32_t atlantico_rerank(
+    const atlantico_handle_t *handle,
+    const char *query,
+    const char *const *docs,
+    size_t n_docs,
+    uint32_t max_len,
+    float *out_scores,
+    size_t out_cap,
+    uint64_t *out_total_tokens
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ATLANTICO_RT_H */

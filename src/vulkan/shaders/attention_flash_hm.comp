@@ -1,0 +1,129 @@
+#version 450
+// FlashAttention varlen bidirecional (local w=128 + global 8k), head_dim=64 fixo.
+// 4 queries x 32 chaves por workgroup (128 threads): cada thread (lx, ly) calcula 1 dot completo
+// (query ly, chave lx) em registradores sem barreiras internas (3 barreiras por bloco de 32 chaves).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Qhm { uint q_hm[]; };
+layout(set = 0, binding = 1) readonly buffer Khm { uint k_hm[]; };
+layout(set = 0, binding = 2) readonly buffer Vhm { uint v_hm[]; };
+layout(set = 0, binding = 3) readonly buffer CuSeqlens { uint cu_seqlens[]; };
+layout(set = 0, binding = 4) readonly buffer DocOfTok { uint doc_of_tok[]; };
+layout(set = 0, binding = 5) writeonly buffer OutF16 { uint out_f16[]; };
+
+layout(push_constant) uniform Params {
+    uint T;
+    uint num_heads;
+    uint half_window; // 64 para local (w=128), 0 para global
+    float scale;
+} p;
+
+shared vec2 Qs[4][32];
+shared vec2 Ks[32][33]; // +1 padding contra conflito de banco
+shared vec2 Vs[32][33];
+shared float tile_scores[4][32];
+shared uint tg_los[4];
+shared uint tg_his[4];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x; // 0..31 (chave no Q@K^T; par de dimensoes no P@V)
+    uint ly = gl_LocalInvocationID.y; // 0..3  (4 queries por workgroup)
+    uint tid = ly * 32u + lx;         // 0..127
+
+    uint head = gl_WorkGroupID.y;
+    uint q_tok = gl_WorkGroupID.x * 4u + ly;
+    bool valid_q = (q_tok < p.T);
+
+    uint my_lo = p.T;
+    uint my_hi = 0u;
+    if (valid_q) {
+        uint doc = doc_of_tok[q_tok];
+        uint ds = cu_seqlens[doc];
+        uint de = cu_seqlens[doc + 1u];
+        if (p.half_window > 0u) {
+            my_lo = (q_tok > ds + p.half_window) ? (q_tok - p.half_window) : ds;
+            my_hi = min(de, q_tok + p.half_window + 1u);
+        } else {
+            my_lo = ds;
+            my_hi = de;
+        }
+    }
+
+    uint head_u = head * p.T * 32u;
+    Qs[ly][lx] = valid_q ? unpackHalf2x16(q_hm[head_u + q_tok * 32u + lx]) : vec2(0.0);
+    if (lx == 0u) {
+        tg_los[ly] = my_lo;
+        tg_his[ly] = my_hi;
+    }
+    barrier();
+
+    uint tg_lo = min(min(tg_los[0], tg_los[1]), min(tg_los[2], tg_los[3]));
+    uint tg_hi = max(max(tg_his[0], tg_his[1]), max(tg_his[2], tg_his[3]));
+
+    float m_i = -3.402823466e+38;
+    float l_i = 0.0;
+    vec2 o_val = vec2(0.0);
+
+    for (uint k_start = tg_lo; k_start < tg_hi; k_start += 32u) {
+        uint k_len = min(32u, tg_hi - k_start);
+
+        // 128 threads carregam 32x32 uints = 1024 uints (8 uints/thread)
+        for (uint step = 0u; step < 8u; ++step) {
+            uint idx = tid + step * 128u;
+            uint r = idx >> 5;
+            uint c = idx & 31u;
+            if (r < k_len) {
+                uint src = head_u + (k_start + r) * 32u + c;
+                Ks[r][c] = unpackHalf2x16(k_hm[src]);
+                Vs[r][c] = unpackHalf2x16(v_hm[src]);
+            }
+        }
+        barrier();
+
+        // 1) Cada thread (lx, ly) calcula o score completo da chave `k_start + lx` para a query `ly`
+        uint k_idx = k_start + lx;
+        if (valid_q && lx < k_len && k_idx >= my_lo && k_idx < my_hi) {
+            float acc = 0.0;
+            for (uint c = 0u; c < 32u; ++c) {
+                vec2 qv = Qs[ly][c];
+                vec2 kv = Ks[lx][c];
+                acc = fma(qv.x, kv.x, fma(qv.y, kv.y, acc));
+            }
+            tile_scores[ly][lx] = acc * p.scale;
+        } else {
+            tile_scores[ly][lx] = -3.402823466e+38;
+        }
+        barrier();
+
+        // 2) Softmax online por bloco (1 re-escala de o_val a cada 32 chaves)
+        if (valid_q) {
+            float tile_max = -3.402823466e+38;
+            for (uint j = 0u; j < k_len; ++j) {
+                tile_max = max(tile_max, tile_scores[ly][j]);
+            }
+            if (tile_max > -1.0e30) {
+                float m_new = max(m_i, tile_max);
+                float alpha = (l_i > 0.0) ? exp(m_i - m_new) : 0.0;
+                o_val *= alpha;
+                float sum_p = 0.0;
+                for (uint j = 0u; j < k_len; ++j) {
+                    float sc = tile_scores[ly][j];
+                    if (sc > -1.0e30) {
+                        float prob = exp(sc - m_new);
+                        sum_p += prob;
+                        o_val = fma(vec2(prob), Vs[j][lx], o_val);
+                    }
+                }
+                l_i = l_i * alpha + sum_p;
+                m_i = m_new;
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q && l_i > 0.0) {
+        float inv_l = 1.0 / l_i;
+        uint oo_u = q_tok * (p.num_heads * 32u) + head * 32u;
+        out_f16[oo_u + lx] = packHalf2x16(o_val * inv_l);
+    }
+}

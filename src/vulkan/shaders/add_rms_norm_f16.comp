@@ -1,0 +1,54 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Hidden { float h[]; };
+layout(set = 0, binding = 1) readonly buffer Proj { float proj[]; };
+layout(set = 0, binding = 2) readonly buffer Weight { float weight[]; };
+layout(set = 0, binding = 3) writeonly buffer OutF16 { uint out_f16[]; };
+
+layout(push_constant) uniform Params {
+    uint T;
+    uint H;
+    float eps;
+    uint has_proj;
+} p;
+
+shared float sdata[256];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= p.T) return;
+
+    uint base = t * p.H;
+    uint h2 = p.H >> 1;
+    float ss = 0.0;
+    for (uint j = tid; j < h2; j += 256u) {
+        uint idx = base + j * 2u;
+        float v0 = h[idx];
+        float v1 = h[idx + 1u];
+        if (p.has_proj != 0u) {
+            v0 += proj[idx];
+            v1 += proj[idx + 1u];
+            h[idx] = v0;
+            h[idx + 1u] = v1;
+        }
+        ss += v0 * v0 + v1 * v1;
+    }
+    sdata[tid] = ss;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(sdata[0] / float(p.H) + p.eps);
+    uint out_base = t * h2;
+    for (uint j = tid; j < h2; j += 256u) {
+        uint idx = base + j * 2u;
+        float y0 = h[idx] * inv_rms * weight[j * 2u];
+        float y1 = h[idx + 1u] * inv_rms * weight[j * 2u + 1u];
+        out_f16[out_base + j] = packHalf2x16(vec2(y0, y1));
+    }
+}
