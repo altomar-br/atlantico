@@ -29,6 +29,18 @@ typedef enum atlantico_device_t {
     ATLANTICO_DEVICE_VULKAN = 3
 } atlantico_device_t;
 
+typedef enum atlantico_route_t {
+    ATLANTICO_ROUTE_DEFAULT = 0,
+    ATLANTICO_ROUTE_DOCUMENT = 1,
+    ATLANTICO_ROUTE_QUERY = 2
+} atlantico_route_t;
+
+typedef enum atlantico_model_mode_t {
+    ATLANTICO_MODE_ENCODER = 0,
+    ATLANTICO_MODE_STATIC = 1,
+    ATLANTICO_MODE_STATIC_DAN = 2
+} atlantico_model_mode_t;
+
 typedef enum atlantico_status_t {
     ATLANTICO_OK = 0,
     ATLANTICO_ERR_NULL = 1,
@@ -47,14 +59,17 @@ uint32_t atlantico_abi_version(void);
 /* Ultima mensagem de erro da thread atual (string UTF-8 estatica/thread-local; "" se sem erro). */
 const char *atlantico_last_error(void);
 
-/* Carrega um diretorio exportado (`config.json` + `model.safetensors`).
- * - dtype: ATLANTICO_DTYPE_F32 (0), ATLANTICO_DTYPE_F16 (1) ou ATLANTICO_DTYPE_Q8_0 (2).
+/* Carrega um diretorio de modelo:
+ * - encoder (`config.json` + `model.safetensors`): usa `dtype` (`F32`/`F16`/`Q8_0`).
+ * - static / static-dan (`atlantico.json` + `tokenizer.json` + pesos): autodetecta o modo e
+ *   o formato de pesos declarado em `atlantico.json` (`dtype` validado apenas como enum).
  * - threads: 0 detecta automaticamente todos os nucleos da CPU.
  * Retorna NULL em caso de erro (consulte `atlantico_last_error()`).
  */
 atlantico_handle_t *atlantico_load(const char *model_dir, uint32_t dtype, uint32_t threads);
 
 /* Variante com selecao de backend (`ATLANTICO_DEVICE_AUTO`, `CPU`, `METAL` ou `VULKAN`).
+ * Modelos static/static-dan operam em CPU (`AUTO` ou `CPU`).
  * Em macOS com link estatico (`libatlantico.a`), linke tambem `-framework Metal -framework Foundation`.
  */
 atlantico_handle_t *atlantico_load_ex(
@@ -68,14 +83,15 @@ atlantico_handle_t *atlantico_load_ex(
 void atlantico_free(atlantico_handle_t *handle);
 
 /* Metadados do modelo carregado (retornam 0 / "" se handle == NULL). */
+uint32_t atlantico_model_mode(const atlantico_handle_t *handle);
 uint32_t atlantico_hidden_size(const atlantico_handle_t *handle);
 uint32_t atlantico_max_seq_len(const atlantico_handle_t *handle);
 uint32_t atlantico_has_rerank_head(const atlantico_handle_t *handle);
 uint64_t atlantico_weight_bytes(const atlantico_handle_t *handle);
 const char *atlantico_device_name(const atlantico_handle_t *handle);
 
-/* Gera embeddings `mean + L2` para `n_texts` strings UTF-8.
- * - mrl_dim: 0 usa `hidden_size` completo; caso contrario valida dimensao Matryoshka (ex.: 512, 256, 128).
+/* Gera embeddings `mean + L2` para `n_texts` strings UTF-8 (rota padrao do modelo).
+ * - mrl_dim: 0 usa `hidden_size` completo; caso contrario valida dimensao Matryoshka (ex.: 512, 384, 256).
  * - max_len: 0 usa `max_seq_len` do modelo (8192).
  * - out_buf: buffer de `float` alocado pelo chamador com capacidade `out_cap >= n_texts * dim`.
  * - out_total_tokens: opcional (pode ser NULL), recebe total de tokens processados.
@@ -85,6 +101,22 @@ int32_t atlantico_embed_batch(
     const atlantico_handle_t *handle,
     const char *const *texts,
     size_t n_texts,
+    uint32_t mrl_dim,
+    uint32_t max_len,
+    float *out_buf,
+    size_t out_cap,
+    uint64_t *out_total_tokens
+);
+
+/* Variante com selecao explicita de rota (`ATLANTICO_ROUTE_DEFAULT`, `DOCUMENT` ou `QUERY`).
+ * Rotas explicitas (`DOCUMENT`/`QUERY`) aplicam-se a modelos `ATLANTICO_MODE_STATIC_DAN`.
+ * Em modelos static e static-dan escreve diretamente em `out_buf` sem alocacao extra de saida.
+ */
+int32_t atlantico_embed_batch_routed(
+    const atlantico_handle_t *handle,
+    const char *const *texts,
+    size_t n_texts,
+    uint32_t route,
     uint32_t mrl_dim,
     uint32_t max_len,
     float *out_buf,

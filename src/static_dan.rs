@@ -359,6 +359,24 @@ impl StaticDanModel {
             Some(d) => self.cfg.validate_mrl_dim(d)?,
             None => self.cfg.d_out,
         };
+        let mut out = vec![0f32; texts.len() * out_dim];
+        let total_tokens = self.embed_into(texts, route, mrl_dim, max_len, &mut out)?;
+        Ok((out, total_tokens))
+    }
+
+    /// Escreve os embeddings diretamente em `out` (`out.len() >= texts.len() * out_dim`), sem alocacao extra.
+    pub fn embed_into(
+        &self,
+        texts: &[&str],
+        route: DanRoute,
+        mrl_dim: Option<usize>,
+        max_len: usize,
+        out: &mut [f32],
+    ) -> Result<usize, String> {
+        let out_dim = match mrl_dim {
+            Some(d) => self.cfg.validate_mrl_dim(d)?,
+            None => self.cfg.d_out,
+        };
         let cap = if max_len == 0 {
             self.cfg.max_seq_len
         } else {
@@ -367,11 +385,21 @@ impl StaticDanModel {
         if cap == 0 {
             return Err("max_len deve ser > 0".into());
         }
-        if texts.is_empty() {
-            return Ok((Vec::new(), 0));
+        let need = texts
+            .len()
+            .checked_mul(out_dim)
+            .ok_or("overflow em texts.len() * dim")?;
+        if out.len() < need {
+            return Err(format!(
+                "buffer de saida insuficiente: {} < {need}",
+                out.len()
+            ));
         }
+        if texts.is_empty() {
+            return Ok(0);
+        }
+        let out = &mut out[..need];
 
-        let mut out = vec![0f32; texts.len() * out_dim];
         let mut local_ws;
         let mut guard = self.ws.try_lock().ok();
         let ws: &mut DanWorkspace = match guard.as_deref_mut() {
@@ -389,7 +417,7 @@ impl StaticDanModel {
             let tile_out = &mut out[start * out_dim..(start + m) * out_dim];
             total_tokens += self.embed_tile(tile_texts, route, out_dim, cap, tile_out, ws)?;
         }
-        Ok((out, total_tokens))
+        Ok(total_tokens)
     }
 
     fn embed_tile(

@@ -157,6 +157,18 @@ impl StaticModel {
 
     /// Embeddings achatados em `texts.len() * dim` e total de tokens processados.
     pub fn embed(&self, texts: &[&str], max_len: usize) -> Result<(Vec<f32>, usize), String> {
+        let mut out = vec![0f32; texts.len() * self.cfg.dim];
+        let total_tokens = self.embed_into(texts, max_len, &mut out)?;
+        Ok((out, total_tokens))
+    }
+
+    /// Escreve os embeddings diretamente em `out` (`out.len() >= texts.len() * dim`), sem alocacao extra.
+    pub fn embed_into(
+        &self,
+        texts: &[&str],
+        max_len: usize,
+        out: &mut [f32],
+    ) -> Result<usize, String> {
         let cap = if max_len == 0 {
             self.cfg.max_seq_len
         } else {
@@ -167,7 +179,20 @@ impl StaticModel {
         }
         let dim = self.cfg.dim;
         let pad_id = self.cfg.pad_id as u32;
-        let mut out = vec![0f32; texts.len() * dim];
+        let need = texts
+            .len()
+            .checked_mul(dim)
+            .ok_or("overflow em texts.len() * dim")?;
+        if out.len() < need {
+            return Err(format!(
+                "buffer de saida insuficiente: {} < {need}",
+                out.len()
+            ));
+        }
+        if texts.is_empty() {
+            return Ok(0);
+        }
+        let out = &mut out[..need];
 
         let total_bytes: usize = texts.iter().map(|t| t.len()).sum();
         if texts.len() < PARALLEL_MIN_DOCS
@@ -189,7 +214,7 @@ impl StaticModel {
                 total_tokens += ws.ids.len();
                 pool_l2_into(&self.weights, &ws.ids, dim, pad_id, dst, &mut ws.dedup)?;
             }
-            return Ok((out, total_tokens));
+            return Ok(total_tokens);
         }
 
         let active = (total_bytes / 2_048)
@@ -244,7 +269,7 @@ impl StaticModel {
         if let Some(e) = first_err.into_inner().unwrap() {
             return Err(e);
         }
-        Ok((out, total_tokens.into_inner()))
+        Ok(total_tokens.into_inner())
     }
 }
 

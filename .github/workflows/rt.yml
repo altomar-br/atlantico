@@ -20,4 +20,9 @@ jobs:
       - name: Unit tests
         run: cargo test --lib
       - name: Fast integration tests
-        run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity
+        run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity --test static_dan_parity
+      - name: C ABI header and smoke test
+        run: |
+          cargo build --lib
+          cc -std=c11 -Wall -Wextra -Werror -I include tests/capi_c_smoke.c -L target/debug -latlantico -Wl,-rpath,'$ORIGIN' -lm -o target/debug/capi_c_smoke
+          ./target/debug/capi_c_smoke
