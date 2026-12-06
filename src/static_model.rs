@@ -4,6 +4,8 @@
 //! Forward: tokenizer Sururu-32k -> mean pooling (sem pad) -> L2.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::config::StaticConfig;
@@ -120,17 +122,14 @@ impl StaticModel {
             return Err("max_len deve ser > 0".into());
         }
         let dim = self.cfg.dim;
-        let mut out = Vec::with_capacity(texts.len() * dim);
-        let mut total_tokens = 0;
-        for text in texts {
-            let ids = self.tokenizer.encode_single(text, cap);
+        let mut out = vec![0f32; texts.len() * dim];
+        let mut ids = Vec::with_capacity(cap.min(512));
+        let mut total_tokens = 0usize;
+        let pad_id = self.cfg.pad_id as u32;
+        for (text, dst) in texts.iter().zip(out.chunks_exact_mut(dim)) {
+            self.tokenizer.encode_single_into(text, cap, &mut ids);
             total_tokens += ids.len();
-            out.extend(pool_mean_l2(
-                &self.weights,
-                &ids,
-                dim,
-                self.cfg.pad_id as u32,
-            )?);
+            pool_mean_l2_into(&self.weights, &ids, dim, pad_id, dst)?;
         }
         Ok((out, total_tokens))
     }
@@ -143,24 +142,41 @@ struct TensorEntry {
     b: usize,
 }
 
-fn parse_safetensors(bytes: &[u8]) -> Result<(usize, HashMap<String, TensorEntry>), String> {
-    if bytes.len() < 8 {
+const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Abre o `.safetensors`, le e valida apenas o cabecalho JSON (sem carregar os pesos em um buffer extra).
+fn open_safetensors(path: &Path) -> Result<(File, usize, HashMap<String, TensorEntry>), String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = usize::try_from(
+        file.metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len(),
+    )
+    .map_err(|_| "safetensors: arquivo grande demais")?;
+    if file_len < 8 {
         return Err("safetensors: arquivo truncado".into());
     }
-    let hlen = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let hlen = usize::try_from(u64::from_le_bytes(len_buf))
         .map_err(|_| "safetensors: cabecalho grande demais")?;
+    if hlen > MAX_HEADER_BYTES {
+        return Err("safetensors: cabecalho excede limite de seguranca".into());
+    }
     let data_start = 8usize
         .checked_add(hlen)
-        .filter(|&end| end <= bytes.len())
+        .filter(|&end| end <= file_len)
         .ok_or("safetensors: cabecalho excede o arquivo")?;
-    let header = json::parse(
-        std::str::from_utf8(&bytes[8..data_start])
-            .map_err(|_| "safetensors: cabecalho nao e UTF-8")?,
-    )?;
+    let mut hbuf = vec![0u8; hlen];
+    file.read_exact(&mut hbuf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let header =
+        json::parse(std::str::from_utf8(&hbuf).map_err(|_| "safetensors: cabecalho nao e UTF-8")?)?;
     let entries = header
         .as_object()
         .ok_or("safetensors: cabecalho nao e objeto")?;
-    let data_len = bytes.len() - data_start;
+    let data_len = file_len - data_start;
     let mut map = HashMap::new();
     let mut spans = Vec::new();
     for (name, t) in entries {
@@ -221,12 +237,65 @@ fn parse_safetensors(bytes: &[u8]) -> Result<(usize, HashMap<String, TensorEntry
             "safetensors: dados nao contiguos (lacuna, sobreposicao ou bytes sobrando)".into(),
         );
     }
-    Ok((data_start, map))
+    Ok((file, data_start, map))
+}
+
+fn read_u8_tensor(
+    file: &mut File,
+    data_start: usize,
+    entry: &TensorEntry,
+    expected_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if entry.b - entry.a != expected_bytes {
+        return Err(format!("{label}: bytes incoerentes com shape"));
+    }
+    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+        .map_err(|e| format!("{label}: {e}"))?;
+    let mut buf = vec![0u8; expected_bytes];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("{label}: {e}"))?;
+    Ok(buf)
+}
+
+/// Reinterpreta `Vec<u8>` como `Vec<i8>` sem copia (mesmo tamanho, alinhamento e layout).
+fn vec_u8_to_i8(v: Vec<u8>) -> Vec<i8> {
+    let mut v = std::mem::ManuallyDrop::new(v);
+    // SAFETY: u8 e i8 possuem tamanho 1, alinhamento 1 e todos os padroes de bits validos;
+    // `ManuallyDrop` evita double-free e preserva ptr/len/cap exatos do alocador global.
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut i8, v.len(), v.capacity()) }
+}
+
+fn read_f32_tensor(
+    file: &mut File,
+    data_start: usize,
+    entry: &TensorEntry,
+    expected_elems: usize,
+    label: &str,
+) -> Result<Vec<f32>, String> {
+    let expected_bytes = expected_elems
+        .checked_mul(4)
+        .ok_or_else(|| format!("{label}: overflow de tamanho"))?;
+    if entry.b - entry.a != expected_bytes {
+        return Err(format!("{label}: bytes incoerentes com shape"));
+    }
+    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+        .map_err(|e| format!("{label}: {e}"))?;
+    let mut out = vec![0f32; expected_elems];
+    // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos;
+    // todos os valores lidos sao validados contra NaN/Inf pelos chamadores.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
+    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    #[cfg(target_endian = "big")]
+    for v in &mut out {
+        *v = f32::from_le_bytes(v.to_ne_bytes());
+    }
+    Ok(out)
 }
 
 fn read_f32(path: &Path, cfg: &StaticConfig) -> Result<Vec<f32>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (data_start, map) = parse_safetensors(&bytes)?;
+    let (mut file, data_start, map) = open_safetensors(path)?;
     if map.len() != 1 {
         return Err(format!(
             "model.safetensors: esperado 1 tensor, encontrado {}",
@@ -245,17 +314,8 @@ fn read_f32(path: &Path, cfg: &StaticConfig) -> Result<Vec<f32>, String> {
             t.shape, cfg.vocab_size, cfg.dim
         ));
     }
-    let raw = &bytes[data_start + t.a..data_start + t.b];
     let n = cfg.vocab_size * cfg.dim;
-    if raw.len() != n * 4 {
-        return Err("model.safetensors: bytes de `embeddings` incoerentes".into());
-    }
-    let weights: Vec<f32> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
+    let weights = read_f32_tensor(&mut file, data_start, t, n, "model.safetensors")?;
     if weights.iter().any(|v| !v.is_finite()) {
         return Err("model.safetensors: `embeddings` contem NaN/Inf".into());
     }
@@ -263,8 +323,7 @@ fn read_f32(path: &Path, cfg: &StaticConfig) -> Result<Vec<f32>, String> {
 }
 
 fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (data_start, map) = parse_safetensors(&bytes)?;
+    let (mut file, data_start, map) = open_safetensors(path)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int8.safetensors: esperado 2 tensores, encontrado {}",
@@ -274,7 +333,7 @@ fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), Str
     let emb = map
         .get("embeddings")
         .ok_or("model_int8.safetensors: tensor `embeddings` ausente")?;
-    let scales = map
+    let scales_entry = map
         .get("scales")
         .ok_or("model_int8.safetensors: tensor `scales` ausente")?;
     if emb.dtype != "I8" || emb.shape != [cfg.vocab_size, cfg.dim] {
@@ -283,25 +342,27 @@ fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), Str
             cfg.vocab_size, cfg.dim, emb.dtype, emb.shape
         ));
     }
-    if scales.dtype != "F32" || scales.shape != [cfg.vocab_size] {
+    if scales_entry.dtype != "F32" || scales_entry.shape != [cfg.vocab_size] {
         return Err(format!(
             "model_int8.safetensors: `scales` deve ser F32 [{}], veio {:?} {:?}",
-            cfg.vocab_size, scales.dtype, scales.shape
+            cfg.vocab_size, scales_entry.dtype, scales_entry.shape
         ));
     }
     let n = cfg.vocab_size * cfg.dim;
-    let raw_q = &bytes[data_start + emb.a..data_start + emb.b];
-    let raw_s = &bytes[data_start + scales.a..data_start + scales.b];
-    if raw_q.len() != n || raw_s.len() != cfg.vocab_size * 4 {
-        return Err("model_int8.safetensors: bytes incoerentes com shape".into());
-    }
-    let q: Vec<i8> = raw_q.iter().map(|&b| b as i8).collect();
-    let scales: Vec<f32> = raw_s
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
+    let q = vec_u8_to_i8(read_u8_tensor(
+        &mut file,
+        data_start,
+        emb,
+        n,
+        "model_int8.safetensors",
+    )?);
+    let scales = read_f32_tensor(
+        &mut file,
+        data_start,
+        scales_entry,
+        cfg.vocab_size,
+        "model_int8.safetensors",
+    )?;
     if scales.iter().any(|s| !s.is_finite() || *s < 0.0) {
         return Err("model_int8.safetensors: escala invalida".into());
     }
@@ -315,8 +376,7 @@ fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
             cfg.dim
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (data_start, map) = parse_safetensors(&bytes)?;
+    let (mut file, data_start, map) = open_safetensors(path)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int4.safetensors: esperado 2 tensores, encontrado {}",
@@ -326,7 +386,7 @@ fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
     let emb = map
         .get("embeddings")
         .ok_or("model_int4.safetensors: tensor `embeddings` ausente")?;
-    let scales = map
+    let scales_entry = map
         .get("scales")
         .ok_or("model_int4.safetensors: tensor `scales` ausente")?;
     let packed_dim = cfg.dim / 2;
@@ -336,25 +396,21 @@ fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
             cfg.vocab_size, packed_dim, emb.dtype, emb.shape
         ));
     }
-    if scales.dtype != "F32" || scales.shape != [cfg.vocab_size] {
+    if scales_entry.dtype != "F32" || scales_entry.shape != [cfg.vocab_size] {
         return Err(format!(
             "model_int4.safetensors: `scales` deve ser F32 [{}], veio {:?} {:?}",
-            cfg.vocab_size, scales.dtype, scales.shape
+            cfg.vocab_size, scales_entry.dtype, scales_entry.shape
         ));
     }
     let n = cfg.vocab_size * packed_dim;
-    let raw_q = &bytes[data_start + emb.a..data_start + emb.b];
-    let raw_s = &bytes[data_start + scales.a..data_start + scales.b];
-    if raw_q.len() != n || raw_s.len() != cfg.vocab_size * 4 {
-        return Err("model_int4.safetensors: bytes incoerentes com shape".into());
-    }
-    let q = raw_q.to_vec();
-    let scales: Vec<f32> = raw_s
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
+    let q = read_u8_tensor(&mut file, data_start, emb, n, "model_int4.safetensors")?;
+    let scales = read_f32_tensor(
+        &mut file,
+        data_start,
+        scales_entry,
+        cfg.vocab_size,
+        "model_int4.safetensors",
+    )?;
     if scales.iter().any(|s| !s.is_finite() || *s < 0.0) {
         return Err("model_int4.safetensors: escala invalida".into());
     }
@@ -368,8 +424,7 @@ fn read_int2(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
             cfg.dim
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (data_start, map) = parse_safetensors(&bytes)?;
+    let (mut file, data_start, map) = open_safetensors(path)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int2.safetensors: esperado 2 tensores, encontrado {}",
@@ -396,18 +451,14 @@ fn read_int2(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
         ));
     }
     let n = cfg.vocab_size * packed_dim;
-    let raw_q = &bytes[data_start + emb.a..data_start + emb.b];
-    let raw_c = &bytes[data_start + cbs.a..data_start + cbs.b];
-    if raw_q.len() != n || raw_c.len() != cfg.vocab_size * 4 * 4 {
-        return Err("model_int2.safetensors: bytes incoerentes com shape".into());
-    }
-    let q = raw_q.to_vec();
-    let codebooks: Vec<f32> = raw_c
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
+    let q = read_u8_tensor(&mut file, data_start, emb, n, "model_int2.safetensors")?;
+    let codebooks = read_f32_tensor(
+        &mut file,
+        data_start,
+        cbs,
+        cfg.vocab_size * 4,
+        "model_int2.safetensors",
+    )?;
     if codebooks.iter().any(|v| !v.is_finite()) {
         return Err("model_int2.safetensors: codebook com NaN/Inf".into());
     }
@@ -423,20 +474,22 @@ fn sign4(n: u8) -> i8 {
     }
 }
 
-fn pool_mean_l2(
+fn pool_mean_l2_into(
     weights: &StaticWeights,
     ids: &[u32],
     dim: usize,
     pad_id: u32,
-) -> Result<Vec<f32>, String> {
+    mean: &mut [f32],
+) -> Result<(), String> {
     if matches!(weights, StaticWeights::I4 { .. }) && !dim.is_multiple_of(2) {
         return Err(format!("dim {dim} deve ser par para int4"));
     }
     if matches!(weights, StaticWeights::I2 { .. }) && !dim.is_multiple_of(4) {
         return Err(format!("dim {dim} deve ser multiplo de 4 para int2"));
     }
+    debug_assert_eq!(mean.len(), dim);
+    mean.fill(0.0);
     let rows = weights.rows(dim);
-    let mut mean = vec![0f32; dim];
     let mut count = 0usize;
     for &id in ids {
         if id == pad_id {
@@ -484,8 +537,20 @@ fn pool_mean_l2(
     if count > 0 {
         let inv = 1.0 / count as f32;
         mean.iter_mut().for_each(|v| *v *= inv);
-        l2_normalize(&mut mean);
+        l2_normalize(mean);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn pool_mean_l2(
+    weights: &StaticWeights,
+    ids: &[u32],
+    dim: usize,
+    pad_id: u32,
+) -> Result<Vec<f32>, String> {
+    let mut mean = vec![0f32; dim];
+    pool_mean_l2_into(weights, ids, dim, pad_id, &mut mean)?;
     Ok(mean)
 }
 
@@ -574,5 +639,15 @@ mod tests {
     #[test]
     fn rejects_id_outside_vocab() {
         assert!(pool_mean_l2(&f32_weights(), &[4], 2, 1).is_err());
+    }
+
+    #[test]
+    fn pool_into_clears_previous_buffer_contents() {
+        let mut buf = vec![99.0, -42.0];
+        pool_mean_l2_into(&f32_weights(), &[], 2, 1, &mut buf).unwrap();
+        assert_eq!(buf, vec![0.0, 0.0]);
+        buf = vec![99.0, -42.0];
+        pool_mean_l2_into(&f32_weights(), &[0, 2], 2, 1, &mut buf).unwrap();
+        assert_eq!(buf, pool_mean_l2(&f32_weights(), &[0, 2], 2, 1).unwrap());
     }
 }

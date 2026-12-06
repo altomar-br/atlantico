@@ -755,11 +755,11 @@ impl Tokenizer {
         bpe_compute(&self.byte_ids, &self.merges, bytes, out);
     }
 
-    /// Ids do texto sem especiais de modelo, parando assim que houver >= `limit` ids (prefixo exato).
-    fn encode_ids(&self, text: &str, limit: usize) -> Vec<u32> {
-        let mut out = Vec::with_capacity((text.len() / 3 + 4).min(limit));
+    /// Ids do texto sem especiais de modelo, acrescentando em `out` ate `limit` novos ids.
+    fn encode_ids_into(&self, text: &str, limit: usize, out: &mut Vec<u32>) {
+        let target = out.len().saturating_add(limit);
         let mut at = 0;
-        while out.len() < limit {
+        while out.len() < target {
             let found = self.next_added(text, at);
             let seg = &text[at..found.map_or(text.len(), |(s, _, _)| s)];
             let seg: Cow<str> = if is_guaranteed_nfc(seg) || is_nfc(seg) {
@@ -768,8 +768,8 @@ impl Tokenizer {
                 seg.nfc().collect::<String>().into()
             };
             for piece in pretok::split_iter(&seg) {
-                self.bpe(piece, &mut out);
-                if out.len() >= limit {
+                self.bpe(piece, out);
+                if out.len() >= target {
                     break;
                 }
             }
@@ -777,8 +777,27 @@ impl Tokenizer {
             out.push(id);
             at = end;
         }
-        out.truncate(limit);
+        out.truncate(target);
+    }
+
+    /// Ids do texto sem especiais de modelo, parando assim que houver >= `limit` ids (prefixo exato).
+    fn encode_ids(&self, text: &str, limit: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity((text.len() / 3 + 4).min(limit));
+        self.encode_ids_into(text, limit, &mut out);
         out
+    }
+
+    /// Reutiliza `out` para tokenizar uma sequencia sem realocar a cada documento.
+    pub fn encode_single_into(&self, text: &str, max_len: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let cap = max_len.min(MAX_SEQ_LEN);
+        if !self.kind.wraps_specials() {
+            self.encode_ids_into(text, cap, out);
+            return;
+        }
+        out.push(CLS_ID);
+        self.encode_ids_into(text, cap.saturating_sub(2).max(1), out);
+        out.push(SEP_ID);
     }
 
     /// `[CLS] doc [SEP]` no encoder; texto puro (sem especiais) no static.
@@ -787,8 +806,9 @@ impl Tokenizer {
         if !self.kind.wraps_specials() {
             return self.encode_ids(text, cap);
         }
-        let mut ids = vec![CLS_ID];
-        ids.extend(self.encode_ids(text, cap.saturating_sub(2).max(1)));
+        let mut ids = Vec::with_capacity((text.len() / 3 + 6).min(cap));
+        ids.push(CLS_ID);
+        self.encode_ids_into(text, cap.saturating_sub(2).max(1), &mut ids);
         ids.push(SEP_ID);
         ids
     }
@@ -1002,5 +1022,21 @@ mod tests {
         assert_eq!(tok.next_added("a < b e c < d", 0), None);
         assert_eq!(tok.next_added("a < b <|pad|> fim", 0), Some((6, 13, 1)));
         assert_eq!(tok.next_added("a < b <|pad|> fim", 13), None);
+    }
+
+    #[test]
+    fn encode_single_into_reuses_buffer_identically() {
+        let tok = Tokenizer::embedded().unwrap();
+        let mut buf = Vec::with_capacity(128);
+        let cap0 = buf.capacity();
+        for text in [
+            "O banco anunciou a regra.",
+            "",
+            "Ação, coração e LGPD em 2026.",
+        ] {
+            tok.encode_single_into(text, 64, &mut buf);
+            assert_eq!(buf, tok.encode_single(text, 64));
+        }
+        assert_eq!(buf.capacity(), cap0);
     }
 }
