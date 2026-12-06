@@ -1,7 +1,8 @@
 """SDK Python fino (ctypes, apenas stdlib) para o motor de inferencia atlantico.
 
 Zero dependencia de PyTorch, NumPy ou transformers. Carrega `libatlantico.{dylib,so,dll}`
-e expoe embeddings (`mean + L2`, com Matryoshka 512/256/128) e reranking cross-encoder.
+e expoe embeddings (`mean + L2`, com Matryoshka e roteamento `document`/`query` no static-dan)
+e reranking cross-encoder.
 """
 
 from __future__ import annotations
@@ -40,6 +41,20 @@ DEVICE_MAP: dict[str, int] = {
     "mps": 2,
     "vulkan": 3,
     "vk": 3,
+}
+
+ROUTE_MAP: dict[str, int] = {
+    "default": 0,
+    "document": 1,
+    "doc": 1,
+    "query": 2,
+    "q": 2,
+}
+
+MODE_NAMES: dict[int, str] = {
+    0: "encoder",
+    1: "static",
+    2: "static-dan",
 }
 
 
@@ -113,6 +128,7 @@ def _bind_library(path: Path) -> ctypes.CDLL:
     lib.atlantico_free.restype = None
 
     for fn in (
+        lib.atlantico_model_mode,
         lib.atlantico_hidden_size,
         lib.atlantico_max_seq_len,
         lib.atlantico_has_rerank_head,
@@ -137,6 +153,19 @@ def _bind_library(path: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.atlantico_embed_batch.restype = ctypes.c_int32
+
+    lib.atlantico_embed_batch_routed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.atlantico_embed_batch_routed.restype = ctypes.c_int32
 
     lib.atlantico_rerank.argtypes = [
         ctypes.c_void_p,
@@ -243,6 +272,11 @@ class AtlanticoModel:
         return self._dtype
 
     @property
+    def mode(self) -> str:
+        code = int(self._lib.atlantico_model_mode(ctypes.c_void_p(self._require_handle())))
+        return MODE_NAMES.get(code, f"unknown({code})")
+
+    @property
     def hidden_size(self) -> int:
         return int(self._lib.atlantico_hidden_size(ctypes.c_void_p(self._require_handle())))
 
@@ -267,17 +301,30 @@ class AtlanticoModel:
         self,
         texts: str | Sequence[str],
         *,
+        route: str | None = None,
         dimensions: int | None = None,
         max_len: int = 0,
         return_tokens: bool = False,
     ) -> list[list[float]] | tuple[list[list[float]], int]:
-        """Gera embeddings `mean + L2` (com truncamento MRL opcional em `dimensions`)."""
+        """Gera embeddings `mean + L2` (com `route` e truncamento MRL opcionais)."""
         handle = self._require_handle()
         items = [texts] if isinstance(texts, str) else list(texts)
         if not items:
             raise AtlanticoError("texts nao pode ser vazio", ATLANTICO_ERR_INVALID_ARG)
         if max_len < 0:
             raise AtlanticoError("max_len deve ser >= 0", ATLANTICO_ERR_INVALID_ARG)
+
+        if route is None:
+            route_code = 0
+        else:
+            rkey = route.strip().lower()
+            if rkey not in ROUTE_MAP:
+                valid = ", ".join(sorted(ROUTE_MAP))
+                raise AtlanticoError(
+                    f"route invalida `{route}` (validas: {valid})",
+                    ATLANTICO_ERR_INVALID_ARG,
+                )
+            route_code = ROUTE_MAP[rkey]
 
         hs = self.hidden_size
         if dimensions is None:
@@ -299,10 +346,11 @@ class AtlanticoModel:
         total_tokens = ctypes.c_uint64(0)
 
         rc = int(
-            self._lib.atlantico_embed_batch(
+            self._lib.atlantico_embed_batch_routed(
                 ctypes.c_void_p(handle),
                 c_texts,
                 len(encoded),
+                ctypes.c_uint32(route_code),
                 ctypes.c_uint32(mrl_dim),
                 ctypes.c_uint32(max_len),
                 out_buf,
@@ -313,7 +361,7 @@ class AtlanticoModel:
         if rc != ATLANTICO_OK:
             raise AtlanticoError(_last_error(self._lib) or f"erro C ABI {rc}", rc)
 
-        flat = list(out_buf)
+        flat = out_buf[:]
         vectors = [flat[i * out_dim : (i + 1) * out_dim] for i in range(len(encoded))]
         if return_tokens:
             return vectors, int(total_tokens.value)
@@ -323,11 +371,12 @@ class AtlanticoModel:
         self,
         text: str,
         *,
+        route: str | None = None,
         dimensions: int | None = None,
         max_len: int = 0,
     ) -> list[float]:
         """Atalho para embutir um unico texto."""
-        result = self.embed([text], dimensions=dimensions, max_len=max_len)
+        result = self.embed([text], route=route, dimensions=dimensions, max_len=max_len)
         assert isinstance(result, list)
         return result[0]
 
@@ -404,6 +453,8 @@ __all__ = [
     "ABI_VERSION",
     "DEVICE_MAP",
     "DTYPE_MAP",
+    "ROUTE_MAP",
+    "MODE_NAMES",
     "ATLANTICO_OK",
     "ATLANTICO_ERR_NULL",
     "ATLANTICO_ERR_INVALID_ARG",

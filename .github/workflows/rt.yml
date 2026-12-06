@@ -26,3 +26,5 @@ jobs:
           cargo build --lib
           cc -std=c11 -Wall -Wextra -Werror -I include tests/capi_c_smoke.c -L target/debug -latlantico -Wl,-rpath,'$ORIGIN' -lm -o target/debug/capi_c_smoke
           ./target/debug/capi_c_smoke
+      - name: Python ctypes SDK tests
+        run: python3 -m unittest -v python/test_static.py
