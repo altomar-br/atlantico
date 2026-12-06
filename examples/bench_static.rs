@@ -1,8 +1,8 @@
-//! Benchmark modular do recorte static no Atlântico (Pititinga-1 / Sururu-32k).
+//! Benchmark modular do recorte static no Atlântico (Pititinga-1 / Sardinha-1 / Sururu-32k).
 //!
 //! Uso:
 //!   cargo run --release --example bench_static -- \
-//!     --model ../dist/pititinga-1 --profile a|b|c|all [--threads N] [--json-out bench.json]
+//!     --model ../dist/pititinga-1 --profile a|b|c|all [--threads N] [--route document|query] [--dim N] [--json-out bench.json]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -10,10 +10,98 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use atlantico::config::AtlanticoConfig;
 use atlantico::cpu::CpuInfo;
 use atlantico::json::quote_str;
+use atlantico::static_dan::{DanRoute, StaticDanModel};
 use atlantico::static_model::StaticModel;
 use atlantico::tokenizer::{Tokenizer, TokenizerKind};
+
+enum BenchModel {
+    Static(StaticModel),
+    StaticDan(StaticDanModel),
+}
+
+impl BenchModel {
+    fn load(dir: &Path, threads: usize) -> Result<Self, String> {
+        let cfg_path = dir.join("atlantico.json");
+        let raw =
+            fs::read_to_string(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+        match AtlanticoConfig::from_json(&raw)? {
+            AtlanticoConfig::Static(_) => {
+                Ok(Self::Static(StaticModel::load_with_threads(dir, threads)?))
+            }
+            AtlanticoConfig::StaticDan(_) => Ok(Self::StaticDan(
+                StaticDanModel::load_with_threads(dir, threads)?,
+            )),
+        }
+    }
+
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Static(m) => m.model_id(),
+            Self::StaticDan(m) => m.model_id(),
+        }
+    }
+
+    fn arch(&self) -> &str {
+        match self {
+            Self::Static(_) => "static-embedding-v1",
+            Self::StaticDan(_) => "static-dan-v1",
+        }
+    }
+
+    fn weights_format(&self) -> &str {
+        match self {
+            Self::Static(m) => m.weights_format(),
+            Self::StaticDan(m) => m.weights_format(),
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        match self {
+            Self::Static(m) => m.vocab_size(),
+            Self::StaticDan(m) => m.vocab_size(),
+        }
+    }
+
+    fn max_seq_len(&self) -> usize {
+        match self {
+            Self::Static(m) => m.max_seq_len(),
+            Self::StaticDan(m) => m.max_seq_len(),
+        }
+    }
+
+    fn weight_bytes(&self) -> usize {
+        match self {
+            Self::Static(m) => m.weight_bytes(),
+            Self::StaticDan(m) => m.weight_bytes(),
+        }
+    }
+
+    fn num_threads(&self) -> usize {
+        match self {
+            Self::Static(m) => m.num_threads(),
+            Self::StaticDan(m) => m.num_threads(),
+        }
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        max_len: usize,
+        route: Option<DanRoute>,
+        mrl_dim: Option<usize>,
+    ) -> Result<(Vec<f32>, usize), String> {
+        match self {
+            Self::Static(m) => m.embed(texts, max_len),
+            Self::StaticDan(m) => {
+                let r = route.unwrap_or_else(|| m.default_route());
+                m.embed(texts, r, mrl_dim, max_len)
+            }
+        }
+    }
+}
 
 const SENTENCES: &[&str] = &[
     "O Tribunal Regional Federal decidiu manter a regra de correção monetária aplicável aos contratos financeiros celebrados no Brasil em 2026.",
@@ -265,7 +353,13 @@ fn fmt_us(us: f64) -> String {
     }
 }
 
-fn run_case(model: &StaticModel, tok: &Tokenizer, spec: CaseSpec) -> Result<CaseResult, String> {
+fn run_case(
+    model: &BenchModel,
+    tok: &Tokenizer,
+    spec: CaseSpec,
+    route: Option<DanRoute>,
+    mrl_dim: Option<usize>,
+) -> Result<CaseResult, String> {
     let max_len = model.max_seq_len();
     let variants = build_batch_variants(tok, spec.batch, spec.target_tok, max_len);
     let texts: Vec<&str> = (0..spec.batch)
@@ -281,7 +375,7 @@ fn run_case(model: &StaticModel, tok: &Tokenizer, spec: CaseSpec) -> Result<Case
             t_sum += ids.len();
             black_box(ids);
         }
-        let (emb, toks) = model.embed(&texts, max_len)?;
+        let (emb, toks) = model.embed(&texts, max_len, route, mrl_dim)?;
         check_tokens = toks;
         debug_assert_eq!(t_sum, toks);
         black_box(emb);
@@ -301,12 +395,12 @@ fn run_case(model: &StaticModel, tok: &Tokenizer, spec: CaseSpec) -> Result<Case
         tok_us.push(t0.elapsed().as_secs_f64() * 1e6);
     }
 
-    // Medicao ponta a ponta (StaticModel::embed)
+    // Medicao ponta a ponta (embed)
     let mut tot_us = Vec::with_capacity(spec.iters);
     let t_wall = Instant::now();
     for _ in 0..spec.iters {
         let t0 = Instant::now();
-        let (emb, toks) = model.embed(&texts, max_len)?;
+        let (emb, toks) = model.embed(&texts, max_len, route, mrl_dim)?;
         black_box(emb);
         black_box(toks);
         tot_us.push(t0.elapsed().as_secs_f64() * 1e6);
@@ -342,9 +436,12 @@ fn run_case(model: &StaticModel, tok: &Tokenizer, spec: CaseSpec) -> Result<Case
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_json(
     model_dir: &Path,
-    model: &StaticModel,
+    model: &BenchModel,
+    active_dim: usize,
+    active_route: Option<DanRoute>,
     cpu: &CpuInfo,
     threads_req: usize,
     profile: &str,
@@ -359,6 +456,10 @@ fn render_json(
     let _ = writeln!(out, "  \"engine\": \"atlantico\",");
     let _ = writeln!(out, "  \"version\": {},", quote_str(atlantico::VERSION));
     let _ = writeln!(out, "  \"model_id\": {},", quote_str(model.model_id()));
+    let _ = writeln!(out, "  \"model_arch\": {},", quote_str(model.arch()));
+    if let Some(r) = active_route {
+        let _ = writeln!(out, "  \"route\": {},", quote_str(r.as_str()));
+    }
     let _ = writeln!(
         out,
         "  \"model_dir\": {},",
@@ -369,7 +470,7 @@ fn render_json(
         "  \"weights_format\": {},",
         quote_str(model.weights_format())
     );
-    let _ = writeln!(out, "  \"dim\": {},", model.dim());
+    let _ = writeln!(out, "  \"dim\": {},", active_dim);
     let _ = writeln!(out, "  \"vocab_size\": {},", model.vocab_size());
     let _ = writeln!(out, "  \"weight_bytes\": {},", model.weight_bytes());
     let _ = writeln!(out, "  \"arch\": {},", quote_str(cpu.arch));
@@ -411,7 +512,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "uso: bench_static --model <dir> [--profile a|b|c|all] [--threads N] [--json-out <arquivo>]"
+            "uso: bench_static --model <dir> [--profile a|b|c|all] [--threads N] [--route document|query] [--dim N] [--json-out <arquivo>]"
         );
         return;
     }
@@ -424,6 +525,26 @@ fn main() {
     let threads_req: usize = arg_val(&args, "--threads")
         .and_then(|s| s.parse().ok())
         .unwrap_or(cpu.threads);
+    let route_arg = match arg_val(&args, "--route") {
+        Some(raw) => match DanRoute::parse(&raw) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("erro: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let dim_arg: Option<usize> = match arg_val(&args, "--dim") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(d) => Some(d),
+            Err(_) => {
+                eprintln!("erro: valor invalido para --dim: `{raw}`");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let json_out = arg_val(&args, "--json-out").map(PathBuf::from);
 
     let specs = match specs_for_profile(&profile) {
@@ -436,7 +557,7 @@ fn main() {
 
     let t_all = Instant::now();
     let t_load = Instant::now();
-    let model = match StaticModel::load_with_threads(&model_dir, threads_req) {
+    let model = match BenchModel::load(&model_dir, threads_req) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("erro ao carregar modelo em {}: {e}", model_dir.display());
@@ -445,6 +566,38 @@ fn main() {
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let rss_model_mib = peak_rss_mib();
+
+    let (active_dim, active_route) = match &model {
+        BenchModel::Static(m) => {
+            if route_arg.is_some() {
+                eprintln!("erro: modelo static nao suporta --route");
+                std::process::exit(2);
+            }
+            if let Some(d) = dim_arg {
+                if d != m.dim() {
+                    eprintln!(
+                        "erro: modelo static tem dim {}; --dim {d} invalido",
+                        m.dim()
+                    );
+                    std::process::exit(2);
+                }
+            }
+            (m.dim(), None)
+        }
+        BenchModel::StaticDan(m) => {
+            let dim = match dim_arg {
+                Some(d) => match m.config().validate_mrl_dim(d) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("erro: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => m.dim(),
+            };
+            (dim, Some(route_arg.unwrap_or_else(|| m.default_route())))
+        }
+    };
 
     // Carregado separadamente apenas para isolar o tempo de tokenizacao no breakdown.
     let t_tok_load = Instant::now();
@@ -460,13 +613,24 @@ fn main() {
     };
     let tok_load_ms = t_tok_load.elapsed().as_secs_f64() * 1e3;
 
+    let route_tag = active_route
+        .map(|r| format!(" route={}", r.as_str()))
+        .unwrap_or_default();
+    let nn_col_header = if matches!(model, BenchModel::StaticDan(_)) {
+        "nn_p50"
+    } else {
+        "pool_p50"
+    };
+
     println!("========================================================================================================");
     println!(
-        "atlantico v{} | {} ({}) | dim={} vocab={} | peso={:.2} MB",
+        "atlantico v{} | {} ({}, {}){} | dim={} vocab={} | peso={:.2} MB",
         atlantico::VERSION,
         model.model_id(),
+        model.arch(),
         model.weights_format(),
-        model.dim(),
+        route_tag,
+        active_dim,
         model.vocab_size(),
         model.weight_bytes() as f64 / 1e6
     );
@@ -487,7 +651,7 @@ fn main() {
         "batch",
         "tok/doc",
         "tok_p50",
-        "pool_p50",
+        nn_col_header,
         "tot_p50",
         "tot_p95",
         "%tok",
@@ -498,7 +662,7 @@ fn main() {
 
     let mut results = Vec::with_capacity(specs.len());
     for spec in specs {
-        let r = match run_case(&model, &tok, spec) {
+        let r = match run_case(&model, &tok, spec, active_route, dim_arg) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("erro no cenario {}: {e}", spec.name);
@@ -545,6 +709,8 @@ fn main() {
         let json = render_json(
             &model_dir,
             &model,
+            active_dim,
+            active_route,
             &cpu,
             threads_req,
             &profile,

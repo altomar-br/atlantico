@@ -9,6 +9,7 @@ pub mod model;
 pub mod ops;
 pub mod pretok;
 pub mod server;
+pub mod static_dan;
 pub mod static_model;
 pub mod tokenizer;
 pub mod unicode_tables;

@@ -16,10 +16,10 @@ use crate::json::{self, Value};
 use crate::ops;
 use crate::tokenizer::{Tokenizer, TokenizerKind};
 
-const DEDUP_THRESHOLD: usize = 64;
-const PREFETCH_DIST: usize = 4;
-const PARALLEL_MIN_DOCS: usize = 4;
-const PARALLEL_MIN_BYTES: usize = 4_096;
+pub(crate) const DEDUP_THRESHOLD: usize = 64;
+pub(crate) const PREFETCH_DIST: usize = 4;
+pub(crate) const PARALLEL_MIN_DOCS: usize = 4;
+pub(crate) const PARALLEL_MIN_BYTES: usize = 4_096;
 
 enum StaticWeights {
     F32(Vec<f32>),
@@ -39,13 +39,13 @@ impl StaticWeights {
     }
 }
 
-struct WorkerScratch {
-    ids: Vec<u32>,
-    dedup: DedupScratch,
+pub(crate) struct WorkerScratch {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) dedup: DedupScratch,
 }
 
 impl WorkerScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ids: Vec::with_capacity(512),
             dedup: DedupScratch::new(),
@@ -248,17 +248,19 @@ impl StaticModel {
     }
 }
 
-struct TensorEntry {
-    dtype: String,
-    shape: Vec<usize>,
-    a: usize,
-    b: usize,
+pub(crate) struct TensorEntry {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) a: usize,
+    pub(crate) b: usize,
 }
 
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Abre o `.safetensors`, le e valida apenas o cabecalho JSON (sem carregar os pesos em um buffer extra).
-fn open_safetensors(path: &Path) -> Result<(File, usize, HashMap<String, TensorEntry>), String> {
+pub(crate) fn open_safetensors(
+    path: &Path,
+) -> Result<(File, usize, HashMap<String, TensorEntry>), String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file_len = usize::try_from(
         file.metadata()
@@ -353,7 +355,7 @@ fn open_safetensors(path: &Path) -> Result<(File, usize, HashMap<String, TensorE
     Ok((file, data_start, map))
 }
 
-fn read_u8_tensor(
+pub(crate) fn read_u8_tensor(
     file: &mut File,
     data_start: usize,
     entry: &TensorEntry,
@@ -372,14 +374,41 @@ fn read_u8_tensor(
 }
 
 /// Reinterpreta `Vec<u8>` como `Vec<i8>` sem copia (mesmo tamanho, alinhamento e layout).
-fn vec_u8_to_i8(v: Vec<u8>) -> Vec<i8> {
+pub(crate) fn vec_u8_to_i8(v: Vec<u8>) -> Vec<i8> {
     let mut v = std::mem::ManuallyDrop::new(v);
     // SAFETY: u8 e i8 possuem tamanho 1, alinhamento 1 e todos os padroes de bits validos;
     // `ManuallyDrop` evita double-free e preserva ptr/len/cap exatos do alocador global.
     unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut i8, v.len(), v.capacity()) }
 }
 
-fn read_f32_tensor(
+pub(crate) fn read_u16_tensor(
+    file: &mut File,
+    data_start: usize,
+    entry: &TensorEntry,
+    expected_elems: usize,
+    label: &str,
+) -> Result<Vec<u16>, String> {
+    let expected_bytes = expected_elems
+        .checked_mul(2)
+        .ok_or_else(|| format!("{label}: overflow de tamanho"))?;
+    if entry.b - entry.a != expected_bytes {
+        return Err(format!("{label}: bytes incoerentes com shape"));
+    }
+    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+        .map_err(|e| format!("{label}: {e}"))?;
+    let mut out = vec![0u16; expected_elems];
+    // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
+    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    #[cfg(target_endian = "big")]
+    for v in &mut out {
+        *v = u16::from_le_bytes(v.to_ne_bytes());
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_f32_tensor(
     file: &mut File,
     data_start: usize,
     entry: &TensorEntry,
@@ -589,7 +618,7 @@ fn sign4(n: u8) -> i8 {
 }
 
 #[inline(always)]
-fn prefetch_read(ptr: *const u8) {
+pub(crate) fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: `prfm pldl1keep` e uma dica somente-leitura que nunca gera fault.
     unsafe {
@@ -872,7 +901,7 @@ fn add_scaled_f32(dst: &mut [f32], src: &[f32], scale: f32, avx2: bool) {
 }
 
 #[inline(always)]
-fn add_scaled_i8(dst: &mut [f32], src: &[i8], scale: f32, avx2: bool) {
+pub(crate) fn add_scaled_i8(dst: &mut [f32], src: &[i8], scale: f32, avx2: bool) {
     #[cfg(target_arch = "aarch64")]
     {
         let _ = avx2;
@@ -920,7 +949,7 @@ fn add_scaled_i4(dst: &mut [f32], packed: &[u8], scale: f32, avx2: bool) {
 }
 
 #[inline(always)]
-fn detect_avx2_fma() -> bool {
+pub(crate) fn detect_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
@@ -935,14 +964,14 @@ fn detect_avx2_fma() -> bool {
 // Deduplicacao intra-documento O(n) com limpeza O(n_unique) e zero heap por doc
 // =========================================================================
 
-struct DedupScratch {
+pub(crate) struct DedupScratch {
     slots: Vec<(u32, u32)>,
     touched: Vec<u32>,
-    unique: Vec<(u32, u32)>,
+    pub(crate) unique: Vec<(u32, u32)>,
 }
 
 impl DedupScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
             touched: Vec::new(),
@@ -951,7 +980,7 @@ impl DedupScratch {
     }
 
     /// Agrega `(row_id, count)` em `self.unique`, validando `pad_id` e `row < rows`.
-    fn build(&mut self, ids: &[u32], pad_id: u32, rows: usize) -> Result<usize, String> {
+    pub(crate) fn build(&mut self, ids: &[u32], pad_id: u32, rows: usize) -> Result<usize, String> {
         let cap = (ids.len().saturating_mul(2)).next_power_of_two().max(256);
         if self.slots.len() < cap {
             self.slots.resize(cap, (u32::MAX, 0));
@@ -1137,7 +1166,7 @@ fn pool_l2_into(
     Ok(())
 }
 
-fn l2_normalize(v: &mut [f32]) {
+pub(crate) fn l2_normalize(v: &mut [f32]) {
     let norm = ops::dot_f32(v, v).sqrt();
     if norm > 0.0 {
         let inv = 1.0 / norm;

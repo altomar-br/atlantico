@@ -9,6 +9,7 @@ use atlantico::cpu::CpuInfo;
 use atlantico::metal;
 use atlantico::model::{validate_mrl_dim, Device, Encoder};
 use atlantico::server::{self, dtype_name, parse_dtype_str, ServerConfig};
+use atlantico::static_dan::{DanRoute, StaticDanModel};
 use atlantico::static_model::StaticModel;
 use atlantico::tokenizer::Tokenizer;
 use atlantico::vulkan;
@@ -35,7 +36,7 @@ fn print_info() {
     );
     println!("uso:");
     println!("  atlantico info [--model <dir>]");
-    println!("  atlantico embed --model <dir> [--device cpu|metal|vulkan|auto] [--dtype q8|f16|f32] [--dim N] [--max-len N] [--threads N] <texto1> [texto2 ...]");
+    println!("  atlantico embed --model <dir> [--device cpu|metal|vulkan|auto] [--dtype q8|f16|f32] [--dim N] [--route document|query] [--max-len N] [--threads N] <texto1> [texto2 ...]");
     println!("  atlantico rerank --model <dir> [--device cpu|metal|vulkan|auto] [--dtype q8|f16|f32] [--max-len N] [--top-n N] [--threads N] --query <q> <doc1> [doc2 ...]");
     println!("  atlantico serve [--host 127.0.0.1] [--port 8080] [--device cpu|metal|vulkan|auto] [--embed-model <dir>] [--rerank-model <dir>] [--dtype q8|f16|f32] [--threads N]");
 }
@@ -157,6 +158,7 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
     let mut dtype_opt: Option<DType> = None;
     let mut device = Device::Cpu;
     let mut mrl_dim: Option<usize> = None;
+    let mut route_opt: Option<DanRoute> = None;
     let mut max_len: usize = 0;
     let mut threads: usize = 0;
     let mut texts: Vec<String> = Vec::new();
@@ -170,6 +172,7 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
             "--dim" | "--dimensions" => {
                 mrl_dim = Some(parse_usize(&next_arg(args, &mut i, "--dim")?, "--dim")?);
             }
+            "--route" => route_opt = Some(DanRoute::parse(&next_arg(args, &mut i, "--route")?)?),
             "--max-len" => {
                 max_len = parse_usize(&next_arg(args, &mut i, "--max-len")?, "--max-len")?
             }
@@ -190,58 +193,115 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
     if texts.is_empty() {
         return Err("embed requer ao menos um texto".into());
     }
-    if Path::new(&dir).join("atlantico.json").exists() {
+    let cfg_path = Path::new(&dir).join("atlantico.json");
+    if cfg_path.exists() {
         if !matches!(device, Device::Cpu | Device::Auto) {
             return Err("modelo static opera em CPU; use --device cpu ou auto".into());
         }
-        let t_load = Instant::now();
-        let model = StaticModel::load_with_threads(Path::new(&dir), threads)?;
-        let load_s = t_load.elapsed().as_secs_f64();
-        if let Some(dt) = dtype_opt {
-            let ok = matches!(
-                (dt, model.weights_format()),
-                (DType::F32, "f32") | (DType::Q8_0, "int8")
-            );
-            if !ok {
-                return Err(format!(
-                    "modelo usa weights_format `{}`; --dtype {} incompativel",
+        let cfg = AtlanticoConfig::from_json(
+            &std::fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("{}: {e}", cfg_path.display()))?,
+        )?;
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        match cfg {
+            AtlanticoConfig::Static(_) => {
+                if route_opt.is_some() {
+                    return Err("modelo static nao suporta --route".into());
+                }
+                let t_load = Instant::now();
+                let model = StaticModel::load_with_threads(Path::new(&dir), threads)?;
+                let load_s = t_load.elapsed().as_secs_f64();
+                if let Some(dt) = dtype_opt {
+                    let ok = matches!(
+                        (dt, model.weights_format()),
+                        (DType::F32, "f32") | (DType::Q8_0, "int8")
+                    );
+                    if !ok {
+                        return Err(format!(
+                            "modelo usa weights_format `{}`; --dtype {} incompativel",
+                            model.weights_format(),
+                            dtype_name(dt)
+                        ));
+                    }
+                }
+                let dim = match mrl_dim {
+                    Some(d) if d == model.dim() => d,
+                    Some(d) => {
+                        return Err(format!(
+                            "modelo static tem dim {}; --dim {d} nao se aplica",
+                            model.dim()
+                        ))
+                    }
+                    None => model.dim(),
+                };
+                let cap_len = if max_len == 0 {
+                    model.max_seq_len()
+                } else {
+                    max_len.min(model.max_seq_len())
+                };
+                let t_run = Instant::now();
+                let (embs, total_tokens) = model.embed(&refs, cap_len)?;
+                let run_s = t_run.elapsed().as_secs_f64();
+                print_embeddings(dim, &embs, total_tokens);
+                eprintln!(
+                    "[embed] device=cpu model={} dtype={} threads={} docs={} dim={} tokens={} load={:.2}s run={:.2}ms ({:.0} tok/s)",
+                    model.model_id(),
                     model.weights_format(),
-                    dtype_name(dt)
-                ));
+                    model.num_threads(),
+                    texts.len(),
+                    dim,
+                    total_tokens,
+                    load_s,
+                    run_s * 1e3,
+                    total_tokens as f64 / run_s.max(1e-9),
+                );
+            }
+            AtlanticoConfig::StaticDan(_) => {
+                let t_load = Instant::now();
+                let model = StaticDanModel::load_with_threads(Path::new(&dir), threads)?;
+                let load_s = t_load.elapsed().as_secs_f64();
+                if let Some(dt) = dtype_opt {
+                    if dt != DType::Q8_0 {
+                        return Err(format!(
+                            "modelo usa weights_format `{}`; --dtype {} incompativel",
+                            model.weights_format(),
+                            dtype_name(dt)
+                        ));
+                    }
+                }
+                let dim = match mrl_dim {
+                    Some(d) => model.config().validate_mrl_dim(d)?,
+                    None => model.dim(),
+                };
+                let route = route_opt.unwrap_or_else(|| model.default_route());
+                let cap_len = if max_len == 0 {
+                    model.max_seq_len()
+                } else {
+                    max_len.min(model.max_seq_len())
+                };
+                let t_run = Instant::now();
+                let (embs, total_tokens) = model.embed(&refs, route, mrl_dim, cap_len)?;
+                let run_s = t_run.elapsed().as_secs_f64();
+                print_embeddings(dim, &embs, total_tokens);
+                eprintln!(
+                    "[embed] device=cpu model={} dtype={} route={} threads={} docs={} dim={} tokens={} load={:.2}s run={:.2}ms ({:.0} tok/s)",
+                    model.model_id(),
+                    model.weights_format(),
+                    route.as_str(),
+                    model.num_threads(),
+                    texts.len(),
+                    dim,
+                    total_tokens,
+                    load_s,
+                    run_s * 1e3,
+                    total_tokens as f64 / run_s.max(1e-9),
+                );
             }
         }
-        let dim = match mrl_dim {
-            Some(d) if d == model.dim() => d,
-            Some(d) => {
-                return Err(format!(
-                    "modelo static tem dim {}; --dim {d} nao se aplica",
-                    model.dim()
-                ))
-            }
-            None => model.dim(),
-        };
-        let cap_len = if max_len == 0 {
-            model.max_seq_len()
-        } else {
-            max_len.min(model.max_seq_len())
-        };
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let t_run = Instant::now();
-        let (embs, total_tokens) = model.embed(&refs, cap_len)?;
-        let run_s = t_run.elapsed().as_secs_f64();
-        print_embeddings(dim, &embs, total_tokens);
-        eprintln!(
-            "[embed] device=cpu model={} dtype={} threads=1 docs={} dim={} tokens={} load={:.2}s run={:.2}ms ({:.0} tok/s)",
-            model.model_id(),
-            model.weights_format(),
-            texts.len(),
-            dim,
-            total_tokens,
-            load_s,
-            run_s * 1e3,
-            total_tokens as f64 / run_s.max(1e-9),
-        );
         return Ok(());
+    }
+    if route_opt.is_some() {
+        return Err("--route aplica-se apenas a modelos static-dan".into());
     }
     let dtype = default_dtype_for_device(device, dtype_opt);
     let n_threads = if threads == 0 {

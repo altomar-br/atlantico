@@ -14,10 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capi::ABI_VERSION;
-use crate::config::{ModelConfig, ModelMode};
+use crate::config::{AtlanticoConfig, ModelConfig, ModelMode};
 use crate::cpu::CpuInfo;
 use crate::json::{self, quote_str, Value};
 use crate::model::{validate_mrl_dim, Device, Encoder};
+use crate::static_dan::{DanRoute, StaticDanModel};
 use crate::static_model::StaticModel;
 use crate::tokenizer::Tokenizer;
 use crate::weights::DType;
@@ -96,9 +97,15 @@ struct LoadedStatic {
     model: StaticModel,
 }
 
+struct LoadedStaticDan {
+    id: String,
+    model: StaticDanModel,
+}
+
 enum EmbedModel {
     Encoder(LoadedEncoder),
     Static(LoadedStatic),
+    StaticDan(LoadedStaticDan),
 }
 
 impl EmbedModel {
@@ -106,11 +113,12 @@ impl EmbedModel {
         match self {
             Self::Encoder(m) => &m.id,
             Self::Static(m) => &m.id,
+            Self::StaticDan(m) => &m.id,
         }
     }
 
     fn is_static(&self) -> bool {
-        matches!(self, Self::Static(_))
+        matches!(self, Self::Static(_) | Self::StaticDan(_))
     }
 }
 
@@ -154,9 +162,21 @@ impl ServerState {
         let mut tok = None;
         let embed = match embed_dir {
             Some(dir) if embed_is_static => {
-                let model = StaticModel::load_with_threads(Path::new(dir), threads)?;
-                let id = model.model_id().to_string();
-                Some(EmbedModel::Static(LoadedStatic { id, model }))
+                let cfg_path = Path::new(dir).join("atlantico.json");
+                let raw = std::fs::read_to_string(&cfg_path)
+                    .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+                match AtlanticoConfig::from_json(&raw)? {
+                    AtlanticoConfig::Static(_) => {
+                        let model = StaticModel::load_with_threads(Path::new(dir), threads)?;
+                        let id = model.model_id().to_string();
+                        Some(EmbedModel::Static(LoadedStatic { id, model }))
+                    }
+                    AtlanticoConfig::StaticDan(_) => {
+                        let model = StaticDanModel::load_with_threads(Path::new(dir), threads)?;
+                        let id = model.model_id().to_string();
+                        Some(EmbedModel::StaticDan(LoadedStaticDan { id, model }))
+                    }
+                }
             }
             Some(dir) => {
                 let enc =
@@ -191,6 +211,11 @@ impl ServerState {
                 m.enc.device_name().to_string(),
             ),
             (Some(EmbedModel::Static(m)), _) => (
+                m.model.weights_format().to_string(),
+                Device::Cpu,
+                "cpu".to_string(),
+            ),
+            (Some(EmbedModel::StaticDan(m)), _) => (
                 m.model.weights_format().to_string(),
                 Device::Cpu,
                 "cpu".to_string(),
@@ -231,6 +256,15 @@ impl ServerState {
                     "  embed : {} (static, dim={}, max_len={}, format={}, {:.2} MiB)",
                     m.id,
                     m.model.dim(),
+                    m.model.max_seq_len(),
+                    m.model.weights_format(),
+                    m.model.weight_bytes() as f64 / (1024.0 * 1024.0),
+                )),
+                EmbedModel::StaticDan(m) => lines.push(format!(
+                    "  embed : {} (static-dan, dim={}, mrl={:?}, routes=[document,query], max_len={}, format={}, {:.2} MiB)",
+                    m.id,
+                    m.model.dim(),
+                    m.model.mrl_dims(),
                     m.model.max_seq_len(),
                     m.model.weights_format(),
                     m.model.weight_bytes() as f64 / (1024.0 * 1024.0),
@@ -310,6 +344,33 @@ impl ServerState {
                     quote_str(&m.id),
                     m.model.dim(),
                     m.model.max_seq_len(),
+                    quote_str(m.model.weights_format()),
+                    m.model.weight_bytes(),
+                );
+            }
+            Some(EmbedModel::StaticDan(m)) => {
+                let dims = m
+                    .model
+                    .mrl_dims()
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let routes = m
+                    .model
+                    .config()
+                    .routes
+                    .iter()
+                    .map(|r| quote_str(r))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = write!(
+                    out,
+                    r#"{{"id":{},"mode":"static-dan","hidden_size":{},"max_seq_len":{},"mrl_dims":[{dims}],"routes":[{routes}],"default_route":{},"weights_format":{},"weight_bytes":{}}}"#,
+                    quote_str(&m.id),
+                    m.model.dim(),
+                    m.model.max_seq_len(),
+                    quote_str(m.model.default_route().as_str()),
                     quote_str(m.model.weights_format()),
                     m.model.weight_bytes(),
                 );
@@ -415,8 +476,24 @@ impl ServerState {
             },
         };
 
+        let route_req = match root.get("route") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str() {
+                Some(s) => match DanRoute::parse(s) {
+                    Ok(r) => Some(r),
+                    Err(e) => return HttpResponse::bad_request(&e),
+                },
+                None => return HttpResponse::bad_request("`route` deve ser string"),
+            },
+        };
+
         let (dim, embs, total_tokens) = match model {
             EmbedModel::Encoder(m) => {
+                if route_req.is_some() {
+                    return HttpResponse::bad_request(
+                        "campo `route` suportado apenas em modelos static-dan",
+                    );
+                }
                 let mrl_dim = match dim_req {
                     None => None,
                     Some(d) => match validate_mrl_dim(&m.enc.cfg, d) {
@@ -443,6 +520,11 @@ impl ServerState {
                 (mrl_dim.unwrap_or(m.enc.cfg.hidden_size), embs, total_tokens)
             }
             EmbedModel::Static(m) => {
+                if route_req.is_some() {
+                    return HttpResponse::bad_request(
+                        "campo `route` suportado apenas em modelos static-dan",
+                    );
+                }
                 if let Some(d) = dim_req {
                     if d != m.model.dim() {
                         return HttpResponse::bad_request(&format!(
@@ -458,6 +540,24 @@ impl ServerState {
                 };
                 match m.model.embed(&texts, max_len) {
                     Ok((embs, total_tokens)) => (m.model.dim(), embs, total_tokens),
+                    Err(e) => return HttpResponse::internal_error(&e),
+                }
+            }
+            EmbedModel::StaticDan(m) => {
+                let dim = match dim_req {
+                    None => m.model.dim(),
+                    Some(d) => match m.model.config().validate_mrl_dim(d) {
+                        Ok(valid) => valid,
+                        Err(e) => return HttpResponse::bad_request(&e),
+                    },
+                };
+                let route = route_req.unwrap_or_else(|| m.model.default_route());
+                let max_len = match parse_optional_max_len(&root, m.model.max_seq_len()) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                match m.model.embed(&texts, route, dim_req, max_len) {
+                    Ok((embs, total_tokens)) => (dim, embs, total_tokens),
                     Err(e) => return HttpResponse::internal_error(&e),
                 }
             }
