@@ -436,7 +436,7 @@ fn main() {
 
     let t_all = Instant::now();
     let t_load = Instant::now();
-    let model = match StaticModel::load(&model_dir) {
+    let model = match StaticModel::load_with_threads(&model_dir, threads_req) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("erro ao carregar modelo em {}: {e}", model_dir.display());
@@ -471,8 +471,14 @@ fn main() {
         model.weight_bytes() as f64 / 1e6
     );
     println!(
-        "cpu={} ({}t disp, {}t req) | perfil={} | load={:.1} ms (tok={:.1} ms) | rss_modelo={:.1} MiB",
-        cpu.arch, cpu.threads, threads_req, profile, load_ms, tok_load_ms, rss_model_mib
+        "cpu={} ({}t disp, {}t ativo) | perfil={} | load={:.1} ms (tok={:.1} ms) | rss_modelo={:.1} MiB",
+        cpu.arch,
+        cpu.threads,
+        model.num_threads(),
+        profile,
+        load_ms,
+        tok_load_ms,
+        rss_model_mib
     );
     println!("========================================================================================================");
     println!(
@@ -499,16 +505,27 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        let mt_batch = model.num_threads() > 1 && r.spec.batch >= 4;
+        let pool_col = if mt_batch {
+            "-".to_string()
+        } else {
+            fmt_us(r.pool_p50_us)
+        };
+        let pct_col = if mt_batch {
+            format!("{}t", model.num_threads())
+        } else {
+            format!("{:>5.1}%", r.tok_pct)
+        };
         println!(
-            "{:<10} {:>5} {:>7.1} {:>10} {:>10} {:>10} {:>10} {:>5.1}% {:>10.1} {:>11.0}",
+            "{:<10} {:>5} {:>7.1} {:>10} {:>10} {:>10} {:>10} {:>6} {:>10.1} {:>11.0}",
             r.spec.name,
             r.spec.batch,
             r.avg_tok,
             fmt_us(r.tok_p50_us),
-            fmt_us(r.pool_p50_us),
+            pool_col,
             fmt_us(r.tot_p50_us),
             fmt_us(r.tot_p95_us),
-            r.tok_pct,
+            pct_col,
             r.docs_s,
             r.tok_s
         );

@@ -154,7 +154,7 @@ impl ServerState {
         let mut tok = None;
         let embed = match embed_dir {
             Some(dir) if embed_is_static => {
-                let model = StaticModel::load(Path::new(dir))?;
+                let model = StaticModel::load_with_threads(Path::new(dir), threads)?;
                 let id = model.model_id().to_string();
                 Some(EmbedModel::Static(LoadedStatic { id, model }))
             }

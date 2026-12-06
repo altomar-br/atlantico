@@ -162,7 +162,7 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
             return Err("modelo static opera em CPU; use --device cpu ou auto".into());
         }
         let t_load = Instant::now();
-        let model = StaticModel::load(Path::new(&dir))?;
+        let model = StaticModel::load_with_threads(Path::new(&dir), threads)?;
         let load_s = t_load.elapsed().as_secs_f64();
         if let Some(dt) = dtype_opt {
             let ok = matches!(

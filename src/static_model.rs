@@ -7,14 +7,19 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::config::StaticConfig;
+use crate::cpu::{CpuInfo, ThreadPool};
 use crate::json::{self, Value};
 use crate::ops;
 use crate::tokenizer::{Tokenizer, TokenizerKind};
 
 const DEDUP_THRESHOLD: usize = 64;
 const PREFETCH_DIST: usize = 4;
+const PARALLEL_MIN_DOCS: usize = 4;
+const PARALLEL_MIN_BYTES: usize = 4_096;
 
 enum StaticWeights {
     F32(Vec<f32>),
@@ -34,14 +39,34 @@ impl StaticWeights {
     }
 }
 
+struct WorkerScratch {
+    ids: Vec<u32>,
+    dedup: DedupScratch,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            ids: Vec::with_capacity(512),
+            dedup: DedupScratch::new(),
+        }
+    }
+}
+
 pub struct StaticModel {
     cfg: StaticConfig,
     tokenizer: Tokenizer,
     weights: StaticWeights,
+    pool: ThreadPool,
+    scratches: Vec<Mutex<WorkerScratch>>,
 }
 
 impl StaticModel {
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::load_with_threads(dir, 0)
+    }
+
+    pub fn load_with_threads(dir: &Path, threads: usize) -> Result<Self, String> {
         let cfg_path = dir.join("atlantico.json");
         let cfg = StaticConfig::from_json(
             &std::fs::read_to_string(&cfg_path)
@@ -79,11 +104,26 @@ impl StaticModel {
             }
             other => return Err(format!("atlantico.json: weights_format `{other}` invalido")),
         };
+        let n_threads = if threads == 0 {
+            CpuInfo::detect().threads
+        } else {
+            threads
+        };
+        let pool = ThreadPool::new(n_threads);
+        let scratches = (0..pool.num_threads())
+            .map(|_| Mutex::new(WorkerScratch::new()))
+            .collect();
         Ok(Self {
             cfg,
             tokenizer,
             weights,
+            pool,
+            scratches,
         })
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.pool.num_threads()
     }
 
     pub fn model_id(&self) -> &str {
@@ -126,17 +166,85 @@ impl StaticModel {
             return Err("max_len deve ser > 0".into());
         }
         let dim = self.cfg.dim;
-        let mut out = vec![0f32; texts.len() * dim];
-        let mut ids = Vec::with_capacity(cap.min(512));
-        let mut scratch = DedupScratch::new();
-        let mut total_tokens = 0usize;
         let pad_id = self.cfg.pad_id as u32;
-        for (text, dst) in texts.iter().zip(out.chunks_exact_mut(dim)) {
-            self.tokenizer.encode_single_into(text, cap, &mut ids);
-            total_tokens += ids.len();
-            pool_l2_into(&self.weights, &ids, dim, pad_id, dst, &mut scratch)?;
+        let mut out = vec![0f32; texts.len() * dim];
+
+        let total_bytes: usize = texts.iter().map(|t| t.len()).sum();
+        if texts.len() < PARALLEL_MIN_DOCS
+            || self.pool.num_threads() <= 1
+            || total_bytes < PARALLEL_MIN_BYTES
+        {
+            let mut local_fallback;
+            let mut guard = self.scratches[0].try_lock().ok();
+            let ws: &mut WorkerScratch = match guard.as_deref_mut() {
+                Some(ws) => ws,
+                None => {
+                    local_fallback = WorkerScratch::new();
+                    &mut local_fallback
+                }
+            };
+            let mut total_tokens = 0usize;
+            for (text, dst) in texts.iter().zip(out.chunks_exact_mut(dim)) {
+                self.tokenizer.encode_single_into(text, cap, &mut ws.ids);
+                total_tokens += ws.ids.len();
+                pool_l2_into(&self.weights, &ws.ids, dim, pad_id, dst, &mut ws.dedup)?;
+            }
+            return Ok((out, total_tokens));
         }
-        Ok((out, total_tokens))
+
+        let active = (total_bytes / 2_048)
+            .clamp(2, self.pool.num_threads())
+            .min(texts.len());
+        let chunk = if texts.len() >= active * 8 {
+            4
+        } else {
+            (texts.len() / (active * 2)).max(1)
+        };
+
+        let out_base = out.as_mut_ptr() as usize;
+        let next = AtomicUsize::new(0);
+        let total_tokens = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let n_texts = texts.len();
+
+        self.pool.parallel(active, |tid, _| {
+            let mut guard = self.scratches[tid].lock().unwrap();
+            let WorkerScratch { ids, dedup } = &mut *guard;
+            let mut local_tokens = 0usize;
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= n_texts {
+                    break;
+                }
+                let end = (start + chunk).min(n_texts);
+                for idx in start..end {
+                    self.tokenizer.encode_single_into(texts[idx], cap, ids);
+                    local_tokens += ids.len();
+                    // SAFETY: cada `idx` e unico via `fetch_add`, entao as fatias em `out` sao disjuntas.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((out_base as *mut f32).add(idx * dim), dim)
+                    };
+                    if let Err(e) = pool_l2_into(&self.weights, ids, dim, pad_id, dst, dedup) {
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        failed.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            total_tokens.fetch_add(local_tokens, Ordering::Relaxed);
+        });
+
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok((out, total_tokens.into_inner()))
     }
 }
 
@@ -1215,5 +1323,65 @@ mod tests {
         let cos = ops::dot_f32(&got, &naive);
         assert!(max_abs < 1e-5, "max_abs={max_abs}");
         assert!(cos > 0.999_999, "cos={cos}");
+    }
+
+    #[test]
+    fn parallel_embed_matches_single_thread_exactly() {
+        let tok_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sururu-ptbr-32k/tokenizer.json");
+        let tok1 = Tokenizer::from_file_kind(&tok_path, TokenizerKind::Static32k).unwrap();
+        let tok4 = Tokenizer::from_file_kind(&tok_path, TokenizerKind::Static32k).unwrap();
+        let dim = 64usize;
+        let vocab = tok1.vocab_real();
+        let q: Vec<i8> = (0..vocab * dim)
+            .map(|i| ((i.wrapping_mul(31) + 7) % 255) as i8)
+            .collect();
+        let scales: Vec<f32> = (0..vocab)
+            .map(|r| 0.004 + (r % 17) as f32 * 0.001)
+            .collect();
+        let cfg = StaticConfig {
+            format_version: 1,
+            model_id: "test-static".into(),
+            arch: "static-embedding-v1".into(),
+            vocab_size: vocab,
+            dim,
+            pooling: "mean".into(),
+            normalize: "l2".into(),
+            pad_id: 1,
+            tokenizer_id: "test-tok".into(),
+            weights_format: "int8".into(),
+            max_seq_len: 512,
+        };
+        let make = |tok, n_threads| StaticModel {
+            cfg: cfg.clone(),
+            tokenizer: tok,
+            weights: StaticWeights::I8 {
+                q: q.clone(),
+                scales: scales.clone(),
+            },
+            pool: ThreadPool::new(n_threads),
+            scratches: (0..n_threads)
+                .map(|_| Mutex::new(WorkerScratch::new()))
+                .collect(),
+        };
+        let m1 = make(tok1, 1);
+        let m4 = make(tok4, 4);
+
+        let long_doc =
+            "O Tribunal Regional Federal decidiu manter a regra de correção monetária. ".repeat(20);
+        let samples: Vec<String> = (0..64)
+            .map(|i| match i % 4 {
+                0 => String::new(),
+                1 => "<|pad|>".into(),
+                2 => format!("Contrato número {i}: cláusula de rescisão e LGPD em 2026."),
+                _ => long_doc.clone(),
+            })
+            .collect();
+        let refs: Vec<&str> = samples.iter().map(String::as_str).collect();
+
+        let (e1, t1) = m1.embed(&refs, 512).unwrap();
+        let (e4, t4) = m4.embed(&refs, 512).unwrap();
+        assert_eq!(t1, t4);
+        assert_eq!(e1, e4);
     }
 }
