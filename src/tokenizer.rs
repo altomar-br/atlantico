@@ -120,18 +120,332 @@ impl PackedBatch {
     }
 }
 
-/// Par de ids adjacentes -> (rank da merge, id resultante).
-type MergeMap = HashMap<(u32, u32), (u32, u32)>;
+/// Par de ids adjacentes -> (rank da merge, id resultante) em tabela aberta FxHash.
+#[derive(Clone, Copy, Debug)]
+struct MergeSlot {
+    key: u64,
+    rank: u32,
+    merged: u32,
+}
+
+#[derive(Debug)]
+struct MergeTable {
+    slots: Vec<MergeSlot>,
+    shift: u32,
+    mask: usize,
+}
+
+impl MergeTable {
+    fn with_capacity(entries: usize) -> Self {
+        let cap = (entries.saturating_mul(2)).next_power_of_two().max(16);
+        Self {
+            slots: vec![
+                MergeSlot {
+                    key: u64::MAX,
+                    rank: 0,
+                    merged: 0,
+                };
+                cap
+            ],
+            shift: 64 - cap.trailing_zeros(),
+            mask: cap - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn pack(a: u32, b: u32) -> u64 {
+        ((a as u64) << 32) | (b as u64)
+    }
+
+    #[inline(always)]
+    fn slot_index(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    fn insert(&mut self, a: u32, b: u32, rank: u32, merged: u32) {
+        let key = Self::pack(a, b);
+        let mut idx = self.slot_index(key);
+        loop {
+            let s = &mut self.slots[idx];
+            if s.key == u64::MAX || s.key == key {
+                s.key = key;
+                s.rank = rank;
+                s.merged = merged;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+        let key = Self::pack(a, b);
+        let mut idx = self.slot_index(key);
+        loop {
+            let s = self.slots[idx];
+            if s.key == key {
+                return Some((s.rank, s.merged));
+            }
+            if s.key == u64::MAX {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+/// Hash rapido de bytes (word-at-a-time + avalancha final) para a tabela direta do vocabulario.
+#[inline(always)]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x517c_c1b7_2722_0a95;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PieceSlot {
+    hash: u32,
+    off: u32,
+    id: u32,
+    len: u16,
+    _pad: u16,
+}
+
+/// Tabela read-only de pecas cujo BPE exato produz um unico token `[id]`.
+#[derive(Debug)]
+struct PieceTable {
+    slots: Vec<PieceSlot>,
+    bytes: Vec<u8>,
+    mask: usize,
+    count: usize,
+}
+
+impl PieceTable {
+    fn with_capacity(entries: usize, est_bytes: usize) -> Self {
+        let cap = (entries.saturating_mul(2)).next_power_of_two().max(16);
+        Self {
+            slots: vec![
+                PieceSlot {
+                    hash: 0,
+                    off: 0,
+                    id: 0,
+                    len: 0,
+                    _pad: 0,
+                };
+                cap
+            ],
+            bytes: Vec::with_capacity(est_bytes),
+            mask: cap - 1,
+            count: 0,
+        }
+    }
+
+    fn insert(&mut self, piece: &[u8], id: u32) {
+        let plen = piece.len();
+        if plen < 2 || plen > u16::MAX as usize {
+            return;
+        }
+        let h = hash_bytes(piece);
+        let tag = (h >> 32) as u32;
+        let mut idx = (h as usize) & self.mask;
+        loop {
+            let s = self.slots[idx];
+            if s.len == 0 {
+                let off = self.bytes.len() as u32;
+                self.bytes.extend_from_slice(piece);
+                self.slots[idx] = PieceSlot {
+                    hash: tag,
+                    off,
+                    id,
+                    len: plen as u16,
+                    _pad: 0,
+                };
+                self.count += 1;
+                return;
+            }
+            if s.len as usize == plen && s.hash == tag {
+                let off = s.off as usize;
+                if &self.bytes[off..off + plen] == piece {
+                    self.slots[idx].id = id;
+                    return;
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, piece: &[u8]) -> Option<u32> {
+        let plen = piece.len();
+        if plen > u16::MAX as usize {
+            return None;
+        }
+        let h = hash_bytes(piece);
+        let tag = (h >> 32) as u32;
+        let mut idx = (h as usize) & self.mask;
+        loop {
+            let s = self.slots[idx];
+            if s.len == 0 {
+                return None;
+            }
+            if s.len as usize == plen && s.hash == tag {
+                let off = s.off as usize;
+                if &self.bytes[off..off + plen] == piece {
+                    return Some(s.id);
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+const STACK_BPE_CAP: usize = 64;
+
+/// BPE exato em stack para pecas curtas (`len <= 64`, sem alocacoes de heap).
+#[inline]
+fn bpe_stack(byte_ids: &[u32; 256], merges: &MergeTable, bytes: &[u8], out: &mut Vec<u32>) {
+    let mut ids = [0u32; STACK_BPE_CAP];
+    let mut pairs = [(u32::MAX, 0u32); STACK_BPE_CAP];
+    let mut len = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        ids[i] = byte_ids[b as usize];
+    }
+    for i in 0..len - 1 {
+        if let Some(rm) = merges.get(ids[i], ids[i + 1]) {
+            pairs[i] = rm;
+        }
+    }
+    while len >= 2 {
+        let mut best_rank = u32::MAX;
+        let mut best_i = 0usize;
+        for (i, &(rank, _)) in pairs[..len - 1].iter().enumerate() {
+            if rank < best_rank {
+                best_rank = rank;
+                best_i = i;
+            }
+        }
+        if best_rank == u32::MAX {
+            break;
+        }
+        ids[best_i] = pairs[best_i].1;
+        ids.copy_within(best_i + 2..len, best_i + 1);
+        if best_i + 2 < len - 1 {
+            pairs.copy_within(best_i + 2..len - 1, best_i + 1);
+        }
+        len -= 1;
+        if best_i > 0 {
+            pairs[best_i - 1] = merges
+                .get(ids[best_i - 1], ids[best_i])
+                .unwrap_or((u32::MAX, 0));
+        }
+        if best_i + 1 < len {
+            pairs[best_i] = merges
+                .get(ids[best_i], ids[best_i + 1])
+                .unwrap_or((u32::MAX, 0));
+        }
+    }
+    out.extend_from_slice(&ids[..len]);
+}
+
+/// BPE exato `O(n log n)` com `BinaryHeap` para pecas longas (`len > 64`).
+fn bpe_heap(byte_ids: &[u32; 256], merges: &MergeTable, bytes: &[u8], out: &mut Vec<u32>) {
+    let mut ids: Vec<u32> = bytes.iter().map(|&b| byte_ids[b as usize]).collect();
+    let n = ids.len();
+    if n < 2 {
+        out.extend(ids);
+        return;
+    }
+    const NIL: usize = usize::MAX;
+    let mut next: Vec<usize> = (1..=n).collect();
+    next[n - 1] = NIL;
+    let mut dead = vec![false; n];
+    let mut heap = BinaryHeap::new();
+    let push = |heap: &mut BinaryHeap<Reverse<(u32, usize)>>, ids: &[u32], i: usize, j: usize| {
+        if let Some((rank, _)) = merges.get(ids[i], ids[j]) {
+            heap.push(Reverse((rank, i)));
+        }
+    };
+    for i in 0..n - 1 {
+        push(&mut heap, &ids, i, i + 1);
+    }
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    while let Some(Reverse((rank, i))) = heap.pop() {
+        let j = next[i];
+        if dead[i] || j == NIL {
+            continue;
+        }
+        let Some((r, merged)) = merges.get(ids[i], ids[j]) else {
+            continue;
+        };
+        if r != rank {
+            continue;
+        }
+        ids[i] = merged;
+        dead[j] = true;
+        next[i] = next[j];
+        if next[i] != NIL {
+            prev[next[i]] = i;
+            push(&mut heap, &ids, i, next[i]);
+        }
+        if prev[i] != NIL {
+            push(&mut heap, &ids, prev[i], i);
+        }
+    }
+    let mut i = 0;
+    while i != NIL {
+        out.push(ids[i]);
+        i = next[i];
+    }
+}
+
+#[inline]
+fn bpe_compute(byte_ids: &[u32; 256], merges: &MergeTable, bytes: &[u8], out: &mut Vec<u32>) {
+    let n = bytes.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        out.push(byte_ids[bytes[0] as usize]);
+        return;
+    }
+    if n <= STACK_BPE_CAP {
+        bpe_stack(byte_ids, merges, bytes, out);
+    } else {
+        bpe_heap(byte_ids, merges, bytes, out);
+    }
+}
 
 #[derive(Debug)]
 pub struct Tokenizer {
     kind: TokenizerKind,
     vocab_real: usize,
     byte_ids: [u32; 256],
-    merges: MergeMap,
+    merges: MergeTable,
+    pieces: PieceTable,
     /// Added tokens (conteudo, id), todos `normalized=false`: casados no texto cru.
     added: Vec<(String, u32)>,
     added_first_byte: [bool; 256],
+    added_single_byte: Option<u8>,
+}
+
+/// Mapa inverso ByteLevel char -> byte original (`u16::MAX` se fora do alfabeto ByteLevel).
+fn build_char_to_byte() -> [u16; 384] {
+    let mut inv = [u16::MAX; 384];
+    for b in 0..=255u8 {
+        let cp = byte_to_char(b) as usize;
+        inv[cp] = b as u16;
+    }
+    inv
 }
 
 /// Mapa GPT-2 byte -> char imprimivel (ByteLevel).
@@ -244,9 +558,10 @@ impl Tokenizer {
             expect_eq(&root, &["model", key], &want)?;
         }
 
-        let vocab: HashMap<&str, u32> = field(&root, &["model", "vocab"])?
+        let vocab_obj = field(&root, &["model", "vocab"])?
             .as_object()
-            .ok_or("tokenizer.json: vocab nao e objeto")?
+            .ok_or("tokenizer.json: vocab nao e objeto")?;
+        let vocab: HashMap<&str, u32> = vocab_obj
             .iter()
             .map(|(k, v)| {
                 v.as_u64()
@@ -256,17 +571,19 @@ impl Tokenizer {
             .collect::<Result<_, _>>()?;
 
         let mut byte_ids = [0u32; 256];
+        let mut ch_buf = [0u8; 4];
         for b in 0..=255u8 {
-            let ch = byte_to_char(b).to_string();
+            let ch = byte_to_char(b).encode_utf8(&mut ch_buf);
             byte_ids[b as usize] = *vocab
-                .get(ch.as_str())
+                .get(ch)
                 .ok_or_else(|| format!("byte {b:#x} ausente no vocab"))?;
         }
 
         let raw_merges = field(&root, &["model", "merges"])?
             .as_array()
             .ok_or("tokenizer.json: merges nao e lista")?;
-        let mut merges = MergeMap::with_capacity(raw_merges.len());
+        let mut merges = MergeTable::with_capacity(raw_merges.len());
+        let mut joined = String::with_capacity(64);
         for (rank, m) in raw_merges.iter().enumerate() {
             let (a, b) = match m {
                 Value::Arr(p) => match p.as_slice() {
@@ -284,8 +601,39 @@ impl Tokenizer {
                     .copied()
                     .ok_or_else(|| format!("merge {rank}: token {t:?} fora do vocab"))
             };
-            let merged = id(&format!("{a}{b}"))?;
-            merges.insert((id(a)?, id(b)?), (rank as u32, merged)); // duplicata: a ultima vence, como no HF
+            joined.clear();
+            joined.push_str(a);
+            joined.push_str(b);
+            let merged = id(&joined)?;
+            merges.insert(id(a)?, id(b)?, rank as u32, merged); // duplicata: a ultima vence, como no HF
+        }
+
+        // Tabela direta do vocabulario: indexa toda peca cujo BPE exato produz `[id]`.
+        let inv_byte = build_char_to_byte();
+        let mut pieces = PieceTable::with_capacity(vocab.len(), vocab.len() * 8);
+        let mut raw = Vec::with_capacity(64);
+        let mut tmp = Vec::with_capacity(64);
+        for (tok_str, v) in vocab_obj {
+            let id = v.as_u64().expect("vocab validado acima") as u32;
+            raw.clear();
+            let mut valid = true;
+            for ch in tok_str.chars() {
+                let cp = ch as usize;
+                if cp < inv_byte.len() && inv_byte[cp] != u16::MAX {
+                    raw.push(inv_byte[cp] as u8);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid || raw.len() < 2 {
+                continue;
+            }
+            tmp.clear();
+            bpe_compute(&byte_ids, &merges, &raw, &mut tmp);
+            if tmp.len() == 1 && tmp[0] == id {
+                pieces.insert(&raw, id);
+            }
         }
 
         let mut added = Vec::new();
@@ -305,6 +653,11 @@ impl Tokenizer {
                 true;
             added.push((content.to_string(), id));
         }
+        let mut first_bytes = (0..=255u8).filter(|&b| added_first_byte[b as usize]);
+        let added_single_byte = match (first_bytes.next(), first_bytes.next()) {
+            (Some(b), None) => Some(b),
+            _ => None,
+        };
         let max_added = added
             .iter()
             .map(|(_, id)| *id as usize + 1)
@@ -326,8 +679,10 @@ impl Tokenizer {
             vocab_real: observed_vocab,
             byte_ids,
             merges,
+            pieces,
             added,
             added_first_byte,
+            added_single_byte,
         })
     }
 
@@ -350,77 +705,59 @@ impl Tokenizer {
         self.kind.wraps_specials()
     }
 
-    /// Proximo added token em `text[from..]` (leftmost-longest): (inicio, fim, id).
-    fn next_added(&self, text: &str, from: usize) -> Option<(usize, usize, u32)> {
-        let bytes = text.as_bytes();
-        (from..bytes.len())
-            .filter(|&i| self.added_first_byte[bytes[i] as usize])
-            .find_map(|i| {
-                self.added
-                    .iter()
-                    .filter(|(c, _)| bytes[i..].starts_with(c.as_bytes()))
-                    .max_by_key(|(c, _)| c.len())
-                    .map(|(c, id)| (i, i + c.len(), *id))
-            })
+    #[inline]
+    fn match_added_at(&self, bytes: &[u8], i: usize) -> Option<(usize, usize, u32)> {
+        self.added
+            .iter()
+            .filter(|(c, _)| bytes[i..].starts_with(c.as_bytes()))
+            .max_by_key(|(c, _)| c.len())
+            .map(|(c, id)| (i, i + c.len(), *id))
     }
 
-    /// BPE de um pedaco pre-tokenizado (ByteLevel): merge de menor rank, desempate pela esquerda.
+    /// Proximo added token em `text[from..]` (leftmost-longest): (inicio, fim, id).
+    fn next_added(&self, text: &str, from: usize) -> Option<(usize, usize, u32)> {
+        if self.added.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        if let Some(first) = self.added_single_byte {
+            let mut pos = from;
+            while let Some(rel) = bytes[pos..].iter().position(|&b| b == first) {
+                let i = pos + rel;
+                if let Some(found) = self.match_added_at(bytes, i) {
+                    return Some(found);
+                }
+                pos = i + 1;
+            }
+            return None;
+        }
+        (from..bytes.len())
+            .filter(|&i| self.added_first_byte[bytes[i] as usize])
+            .find_map(|i| self.match_added_at(bytes, i))
+    }
+
+    /// BPE de um pedaco pre-tokenizado (ByteLevel): fast-path 1 byte / vocab direto -> Stack-BPE.
+    #[inline(always)]
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
-        let mut ids: Vec<u32> = piece.bytes().map(|b| self.byte_ids[b as usize]).collect();
-        let n = ids.len();
-        if n < 2 {
-            out.extend(ids);
+        let bytes = piece.as_bytes();
+        match bytes.len() {
+            0 => return,
+            1 => {
+                out.push(self.byte_ids[bytes[0] as usize]);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(id) = self.pieces.get(bytes) {
+            out.push(id);
             return;
         }
-        // lista encadeada sobre `ids`; NIL marca ausencia de vizinho, `dead` marca simbolos fundidos
-        const NIL: usize = usize::MAX;
-        let mut next: Vec<usize> = (1..=n).collect();
-        next[n - 1] = NIL;
-        let mut dead = vec![false; n];
-        let mut heap = BinaryHeap::new();
-        let push =
-            |heap: &mut BinaryHeap<Reverse<(u32, usize)>>, ids: &[u32], i: usize, j: usize| {
-                if let Some(&(rank, _)) = self.merges.get(&(ids[i], ids[j])) {
-                    heap.push(Reverse((rank, i)));
-                }
-            };
-        for i in 0..n - 1 {
-            push(&mut heap, &ids, i, i + 1);
-        }
-        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect(); // prev[0] == NIL
-        while let Some(Reverse((rank, i))) = heap.pop() {
-            let j = next[i];
-            if dead[i] || j == NIL {
-                continue;
-            }
-            // entrada obsoleta se o par atual em `i` nao tem mais esse rank (rank e unico por par)
-            let Some(&(r, merged)) = self.merges.get(&(ids[i], ids[j])) else {
-                continue;
-            };
-            if r != rank {
-                continue;
-            }
-            ids[i] = merged;
-            dead[j] = true;
-            next[i] = next[j];
-            if next[i] != NIL {
-                prev[next[i]] = i;
-                push(&mut heap, &ids, i, next[i]);
-            }
-            if prev[i] != NIL {
-                push(&mut heap, &ids, prev[i], i);
-            }
-        }
-        let mut i = 0;
-        while i != NIL {
-            out.push(ids[i]);
-            i = next[i];
-        }
+        bpe_compute(&self.byte_ids, &self.merges, bytes, out);
     }
 
     /// Ids do texto sem especiais de modelo, parando assim que houver >= `limit` ids (prefixo exato).
     fn encode_ids(&self, text: &str, limit: usize) -> Vec<u32> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity((text.len() / 3 + 4).min(limit));
         let mut at = 0;
         while out.len() < limit {
             let found = self.next_added(text, at);
@@ -624,5 +961,46 @@ mod tests {
             assert!(!is_guaranteed_nfc(nfd));
             assert!(!is_nfc(nfd));
         }
+    }
+
+    #[test]
+    fn fast_bpe_matches_heap_reference_across_hits_misses_and_long_pieces() {
+        let tok = Tokenizer::embedded().unwrap();
+        assert!(
+            tok.pieces.count > 40_000,
+            "PieceTable esperada > 40k no Aratu-49k, veio {}",
+            tok.pieces.count
+        );
+        let long_word = "anticonstitucionalissimamente".repeat(4); // > 64 bytes
+        let samples = [
+            "O Tribunal Regional Federal decidiu manter a regra de correção monetária em 2026.",
+            "Cláusula de rescisão, multa proporcional, LGPD, R$ 1.234,56 e CNPJ 12.345.678/0001-99.",
+            "aaaaaaaaaaaa bbbbbbbbbbbb xyzqwerty1234567890",
+            "it's I'M WE'LL they're'ſ 😀🚀 café\u{0301} — § 2º",
+            long_word.as_str(),
+        ];
+        for text in samples {
+            for piece in pretok::split_iter(text) {
+                let mut fast = Vec::new();
+                let mut ref_ids = Vec::new();
+                tok.bpe(piece, &mut fast);
+                bpe_heap(&tok.byte_ids, &tok.merges, piece.as_bytes(), &mut ref_ids);
+                assert_eq!(fast, ref_ids, "divergencia BPE na peca {piece:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn next_added_handles_single_byte_false_positives_and_matches() {
+        let mut tok = Tokenizer::embedded().unwrap();
+        tok.added = vec![("<|pad|>".to_string(), 1)];
+        tok.added_first_byte = [false; 256];
+        tok.added_first_byte[b'<' as usize] = true;
+        tok.added_single_byte = Some(b'<');
+
+        assert_eq!(tok.next_added("texto sem especial", 0), None);
+        assert_eq!(tok.next_added("a < b e c < d", 0), None);
+        assert_eq!(tok.next_added("a < b <|pad|> fim", 0), Some((6, 13, 1)));
+        assert_eq!(tok.next_added("a < b <|pad|> fim", 13), None);
     }
 }
