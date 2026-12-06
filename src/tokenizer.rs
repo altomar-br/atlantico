@@ -175,6 +175,13 @@ fn validate_post_processor(v: &Value) -> Result<(), String> {
     }
 }
 
+/// Todo segmento UTF-8 valido cujos bytes sao `< 0xC4` contem apenas `U+0000..=U+00FF`
+/// (ASCII + Latin-1), faixa em que todo codepoint e combinacao ja estao em NFC.
+#[inline]
+fn is_guaranteed_nfc(s: &str) -> bool {
+    s.as_bytes().iter().all(|&b| b < 0xC4)
+}
+
 impl Tokenizer {
     /// Tokenizer embutido no binario (copia exata de `assets/aratu-49k-tokenizer.json`).
     pub fn embedded() -> Result<Self, String> {
@@ -418,12 +425,12 @@ impl Tokenizer {
         while out.len() < limit {
             let found = self.next_added(text, at);
             let seg = &text[at..found.map_or(text.len(), |(s, _, _)| s)];
-            let seg: Cow<str> = if seg.is_ascii() || is_nfc(seg) {
+            let seg: Cow<str> = if is_guaranteed_nfc(seg) || is_nfc(seg) {
                 seg.into()
             } else {
                 seg.nfc().collect::<String>().into()
             };
-            for piece in pretok::split(&seg) {
+            for piece in pretok::split_iter(&seg) {
                 self.bpe(piece, &mut out);
                 if out.len() >= limit {
                     break;
@@ -595,5 +602,27 @@ mod tests {
             .validate(VOCAB_REAL, &static_added)
             .is_err());
         assert!(TokenizerKind::Static32k.validate(32_768, &[]).is_err());
+    }
+
+    #[test]
+    fn fast_nfc_matches_unicode_normalization_exhaustively() {
+        let mut buf = String::with_capacity(4);
+        for a in 0u32..=255 {
+            let ca = char::from_u32(a).unwrap();
+            buf.clear();
+            buf.push(ca);
+            assert!(is_guaranteed_nfc(&buf));
+            assert!(is_nfc(&buf));
+            for b in 0u32..=255 {
+                buf.truncate(ca.len_utf8());
+                buf.push(char::from_u32(b).unwrap());
+                assert!(is_guaranteed_nfc(&buf));
+                assert!(is_nfc(&buf), "par U+{a:04X} U+{b:04X} nao e NFC");
+            }
+        }
+        for nfd in ["e\u{0301}", "a\u{0303}", "c\u{0327}", "A\u{0302}"] {
+            assert!(!is_guaranteed_nfc(nfd));
+            assert!(!is_nfc(nfd));
+        }
     }
 }
