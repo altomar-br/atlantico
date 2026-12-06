@@ -1,7 +1,7 @@
 //! Loader e forward do modo `static-embedding-v1` (Pititinga-1).
 //!
-//! Pesos: `model.safetensors` (F32) ou `model_int8.safetensors` (int8 por linha + escalas).
-//! Forward: tokenizer Sururu-32k -> mean pooling (sem pad) -> L2.
+//! Pesos: `model.safetensors` (F32), `model_int8.safetensors`, `model_int4.safetensors` ou `model_int2.safetensors`.
+//! Forward: tokenizer Sururu-32k -> pooling SIMD (com deduplicacao em textos medios/longos) -> L2.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,7 +10,11 @@ use std::path::Path;
 
 use crate::config::StaticConfig;
 use crate::json::{self, Value};
+use crate::ops;
 use crate::tokenizer::{Tokenizer, TokenizerKind};
+
+const DEDUP_THRESHOLD: usize = 64;
+const PREFETCH_DIST: usize = 4;
 
 enum StaticWeights {
     F32(Vec<f32>),
@@ -124,12 +128,13 @@ impl StaticModel {
         let dim = self.cfg.dim;
         let mut out = vec![0f32; texts.len() * dim];
         let mut ids = Vec::with_capacity(cap.min(512));
+        let mut scratch = DedupScratch::new();
         let mut total_tokens = 0usize;
         let pad_id = self.cfg.pad_id as u32;
         for (text, dst) in texts.iter().zip(out.chunks_exact_mut(dim)) {
             self.tokenizer.encode_single_into(text, cap, &mut ids);
             total_tokens += ids.len();
-            pool_mean_l2_into(&self.weights, &ids, dim, pad_id, dst)?;
+            pool_l2_into(&self.weights, &ids, dim, pad_id, dst, &mut scratch)?;
         }
         Ok((out, total_tokens))
     }
@@ -465,6 +470,7 @@ fn read_int2(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
     Ok((q, codebooks))
 }
 
+#[inline(always)]
 fn sign4(n: u8) -> i8 {
     let v = (n & 0x0F) as i8;
     if v >= 8 {
@@ -474,12 +480,503 @@ fn sign4(n: u8) -> i8 {
     }
 }
 
-fn pool_mean_l2_into(
+#[inline(always)]
+fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm pldl1keep` e uma dica somente-leitura que nunca gera fault.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` e uma dica somente-leitura que nunca gera fault.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = ptr;
+}
+
+// =========================================================================
+// Microkernels SIMD para acumulacao `dst[i] += scale * row[i]` (F32 / I8 / I4)
+// =========================================================================
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn accum_i8x16_neon(
+    dp: *mut f32,
+    q: std::arch::aarch64::int8x16_t,
+    vs: std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    let lo16 = vmovl_s8(vget_low_s8(q));
+    let hi16 = vmovl_high_s8(q);
+    let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+    let f1 = vcvtq_f32_s32(vmovl_high_s16(lo16));
+    let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+    let f3 = vcvtq_f32_s32(vmovl_high_s16(hi16));
+    vst1q_f32(dp, vfmaq_f32(vld1q_f32(dp), f0, vs));
+    vst1q_f32(dp.add(4), vfmaq_f32(vld1q_f32(dp.add(4)), f1, vs));
+    vst1q_f32(dp.add(8), vfmaq_f32(vld1q_f32(dp.add(8)), f2, vs));
+    vst1q_f32(dp.add(12), vfmaq_f32(vld1q_f32(dp.add(12)), f3, vs));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_scaled_f32_neon(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = vdupq_n_f32(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vfmaq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i)), vs),
+        );
+        vst1q_f32(
+            dp.add(i + 4),
+            vfmaq_f32(vld1q_f32(dp.add(i + 4)), vld1q_f32(sp.add(i + 4)), vs),
+        );
+        vst1q_f32(
+            dp.add(i + 8),
+            vfmaq_f32(vld1q_f32(dp.add(i + 8)), vld1q_f32(sp.add(i + 8)), vs),
+        );
+        vst1q_f32(
+            dp.add(i + 12),
+            vfmaq_f32(vld1q_f32(dp.add(i + 12)), vld1q_f32(sp.add(i + 12)), vs),
+        );
+        i += 16;
+    }
+    while i + 4 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vfmaq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i)), vs),
+        );
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i) * scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_scaled_i8_neon(dst: &mut [f32], src: &[i8], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = vdupq_n_f32(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        accum_i8x16_neon(dp.add(i), vld1q_s8(sp.add(i)), vs);
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i) as f32 * scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_scaled_i4_neon(dst: &mut [f32], packed: &[u8], scale: f32) {
+    use std::arch::aarch64::*;
+    let n_bytes = packed.len();
+    let dp = dst.as_mut_ptr();
+    let sp = packed.as_ptr();
+    let vs = vdupq_n_f32(scale);
+    let mut j = 0usize;
+    while j + 16 <= n_bytes {
+        let raw = vreinterpretq_s8_u8(vld1q_u8(sp.add(j)));
+        let lo_i8 = vshrq_n_s8::<4>(vshlq_n_s8::<4>(raw));
+        let hi_i8 = vshrq_n_s8::<4>(raw);
+        let q0 = vzip1q_s8(lo_i8, hi_i8);
+        let q1 = vzip2q_s8(lo_i8, hi_i8);
+        accum_i8x16_neon(dp.add(2 * j), q0, vs);
+        accum_i8x16_neon(dp.add(2 * j + 16), q1, vs);
+        j += 16;
+    }
+    while j < n_bytes {
+        let b = *sp.add(j);
+        *dp.add(2 * j) += sign4(b) as f32 * scale;
+        *dp.add(2 * j + 1) += sign4(b >> 4) as f32 * scale;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn accum_i8x16_avx2(
+    dp: *mut f32,
+    q: std::arch::x86_64::__m128i,
+    vs: std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    let f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+    let f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q)));
+    _mm256_storeu_ps(dp, _mm256_fmadd_ps(f0, vs, _mm256_loadu_ps(dp)));
+    _mm256_storeu_ps(
+        dp.add(8),
+        _mm256_fmadd_ps(f1, vs, _mm256_loadu_ps(dp.add(8))),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn add_scaled_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        _mm256_storeu_ps(
+            dp.add(i),
+            _mm256_fmadd_ps(_mm256_loadu_ps(sp.add(i)), vs, _mm256_loadu_ps(dp.add(i))),
+        );
+        _mm256_storeu_ps(
+            dp.add(i + 8),
+            _mm256_fmadd_ps(
+                _mm256_loadu_ps(sp.add(i + 8)),
+                vs,
+                _mm256_loadu_ps(dp.add(i + 8)),
+            ),
+        );
+        i += 16;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(
+            dp.add(i),
+            _mm256_fmadd_ps(_mm256_loadu_ps(sp.add(i)), vs, _mm256_loadu_ps(dp.add(i))),
+        );
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i) * scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn add_scaled_i8_avx2(dst: &mut [f32], src: &[i8], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        accum_i8x16_avx2(dp.add(i), _mm_loadu_si128(sp.add(i) as *const __m128i), vs);
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i) as f32 * scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn add_scaled_i4_avx2(dst: &mut [f32], packed: &[u8], scale: f32) {
+    use std::arch::x86_64::*;
+    let n_bytes = packed.len();
+    let dp = dst.as_mut_ptr();
+    let sp = packed.as_ptr();
+    let vs = _mm256_set1_ps(scale);
+    let mask0f = _mm_set1_epi8(0x0F);
+    let eight = _mm_set1_epi8(8);
+    let mut j = 0usize;
+    while j + 16 <= n_bytes {
+        let raw = _mm_loadu_si128(sp.add(j) as *const __m128i);
+        let lo_u = _mm_and_si128(raw, mask0f);
+        let hi_u = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask0f);
+        let lo_i8 = _mm_sub_epi8(_mm_xor_si128(lo_u, eight), eight);
+        let hi_i8 = _mm_sub_epi8(_mm_xor_si128(hi_u, eight), eight);
+        let q0 = _mm_unpacklo_epi8(lo_i8, hi_i8);
+        let q1 = _mm_unpackhi_epi8(lo_i8, hi_i8);
+        accum_i8x16_avx2(dp.add(2 * j), q0, vs);
+        accum_i8x16_avx2(dp.add(2 * j + 16), q1, vs);
+        j += 16;
+    }
+    while j < n_bytes {
+        let b = *sp.add(j);
+        *dp.add(2 * j) += sign4(b) as f32 * scale;
+        *dp.add(2 * j + 1) += sign4(b >> 4) as f32 * scale;
+        j += 1;
+    }
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn add_scaled_f32_scalar(dst: &mut [f32], src: &[f32], scale: f32) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += s * scale;
+    }
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn add_scaled_i8_scalar(dst: &mut [f32], src: &[i8], scale: f32) {
+    for (d, &q) in dst.iter_mut().zip(src) {
+        *d += q as f32 * scale;
+    }
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn add_scaled_i4_scalar(dst: &mut [f32], packed: &[u8], scale: f32) {
+    for (j, &byte) in packed.iter().enumerate() {
+        dst[2 * j] += sign4(byte) as f32 * scale;
+        dst[2 * j + 1] += sign4(byte >> 4) as f32 * scale;
+    }
+}
+
+#[inline(always)]
+fn add_scaled_f32(dst: &mut [f32], src: &[f32], scale: f32, avx2: bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = avx2;
+        // SAFETY: NEON e obrigatorio em aarch64; slices tem mesmo comprimento.
+        unsafe { add_scaled_f32_neon(dst, src, scale) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2 {
+            // SAFETY: avx2 e fma verificados pelo chamador.
+            unsafe { add_scaled_f32_avx2(dst, src, scale) };
+        } else {
+            add_scaled_f32_scalar(dst, src, scale);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = avx2;
+        add_scaled_f32_scalar(dst, src, scale);
+    }
+}
+
+#[inline(always)]
+fn add_scaled_i8(dst: &mut [f32], src: &[i8], scale: f32, avx2: bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = avx2;
+        // SAFETY: NEON e obrigatorio em aarch64; slices tem mesmo comprimento.
+        unsafe { add_scaled_i8_neon(dst, src, scale) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2 {
+            // SAFETY: avx2 e fma verificados pelo chamador.
+            unsafe { add_scaled_i8_avx2(dst, src, scale) };
+        } else {
+            add_scaled_i8_scalar(dst, src, scale);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = avx2;
+        add_scaled_i8_scalar(dst, src, scale);
+    }
+}
+
+#[inline(always)]
+fn add_scaled_i4(dst: &mut [f32], packed: &[u8], scale: f32, avx2: bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = avx2;
+        // SAFETY: NEON e obrigatorio em aarch64; `dst.len() == packed.len() * 2`.
+        unsafe { add_scaled_i4_neon(dst, packed, scale) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2 {
+            // SAFETY: avx2 e fma verificados pelo chamador.
+            unsafe { add_scaled_i4_avx2(dst, packed, scale) };
+        } else {
+            add_scaled_i4_scalar(dst, packed, scale);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = avx2;
+        add_scaled_i4_scalar(dst, packed, scale);
+    }
+}
+
+#[inline(always)]
+fn detect_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+// =========================================================================
+// Deduplicacao intra-documento O(n) com limpeza O(n_unique) e zero heap por doc
+// =========================================================================
+
+struct DedupScratch {
+    slots: Vec<(u32, u32)>,
+    touched: Vec<u32>,
+    unique: Vec<(u32, u32)>,
+}
+
+impl DedupScratch {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            touched: Vec::new(),
+            unique: Vec::new(),
+        }
+    }
+
+    /// Agrega `(row_id, count)` em `self.unique`, validando `pad_id` e `row < rows`.
+    fn build(&mut self, ids: &[u32], pad_id: u32, rows: usize) -> Result<usize, String> {
+        let cap = (ids.len().saturating_mul(2)).next_power_of_two().max(256);
+        if self.slots.len() < cap {
+            self.slots.resize(cap, (u32::MAX, 0));
+        }
+        let table_len = self.slots.len();
+        let shift = 32 - table_len.trailing_zeros();
+        let mask = table_len - 1;
+
+        self.unique.clear();
+        self.touched.clear();
+        let mut count = 0usize;
+
+        for &id in ids {
+            if id == pad_id {
+                continue;
+            }
+            if (id as usize) >= rows {
+                self.reset_slots();
+                return Err(format!("token id {id} fora das embeddings ({rows} linhas)"));
+            }
+            count += 1;
+            let mut idx = (id.wrapping_mul(0x9E37_79B1) >> shift) as usize;
+            loop {
+                let (slot_id, u_idx) = self.slots[idx];
+                if slot_id == id {
+                    self.unique[u_idx as usize].1 += 1;
+                    break;
+                }
+                if slot_id == u32::MAX {
+                    let pos = self.unique.len() as u32;
+                    self.slots[idx] = (id, pos);
+                    self.touched.push(idx as u32);
+                    self.unique.push((id, 1));
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.reset_slots();
+        Ok(count)
+    }
+
+    #[inline]
+    fn reset_slots(&mut self) {
+        for &idx in &self.touched {
+            self.slots[idx as usize].0 = u32::MAX;
+        }
+        self.touched.clear();
+    }
+}
+
+#[inline]
+fn accum_row(
+    weights: &StaticWeights,
+    row: usize,
+    mult: f32,
+    dim: usize,
+    mean: &mut [f32],
+    avx2: bool,
+) {
+    match weights {
+        StaticWeights::F32(w) => {
+            let base = row * dim;
+            add_scaled_f32(mean, &w[base..base + dim], mult, avx2);
+        }
+        StaticWeights::I8 { q, scales } => {
+            let base = row * dim;
+            add_scaled_i8(mean, &q[base..base + dim], mult * scales[row], avx2);
+        }
+        StaticWeights::I4 { q, scales } => {
+            let half = dim / 2;
+            let base = row * half;
+            add_scaled_i4(mean, &q[base..base + half], mult * scales[row], avx2);
+        }
+        StaticWeights::I2 { q, codebooks } => {
+            let qdim = dim / 4;
+            let base = row * qdim;
+            let cb_base = row * 4;
+            let cb = [
+                codebooks[cb_base] * mult,
+                codebooks[cb_base + 1] * mult,
+                codebooks[cb_base + 2] * mult,
+                codebooks[cb_base + 3] * mult,
+            ];
+            for (j, &byte) in q[base..base + qdim].iter().enumerate() {
+                mean[4 * j] += cb[(byte & 0x03) as usize];
+                mean[4 * j + 1] += cb[((byte >> 2) & 0x03) as usize];
+                mean[4 * j + 2] += cb[((byte >> 4) & 0x03) as usize];
+                mean[4 * j + 3] += cb[((byte >> 6) & 0x03) as usize];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn prefetch_row(weights: &StaticWeights, row: usize, dim: usize) {
+    match weights {
+        StaticWeights::F32(w) => {
+            let p = unsafe { w.as_ptr().add(row * dim) as *const u8 };
+            prefetch_read(p);
+            if dim * 4 > 128 {
+                prefetch_read(unsafe { p.add(128) });
+            }
+        }
+        StaticWeights::I8 { q, .. } => {
+            let p = unsafe { q.as_ptr().add(row * dim) as *const u8 };
+            prefetch_read(p);
+            if dim > 128 {
+                prefetch_read(unsafe { p.add(128) });
+            }
+        }
+        StaticWeights::I4 { q, .. } => {
+            let half = dim / 2;
+            let p = unsafe { q.as_ptr().add(row * half) };
+            prefetch_read(p);
+            if half > 128 {
+                prefetch_read(unsafe { p.add(128) });
+            }
+        }
+        StaticWeights::I2 { q, .. } => {
+            let p = unsafe { q.as_ptr().add(row * (dim / 4)) };
+            prefetch_read(p);
+        }
+    }
+}
+
+fn pool_l2_into(
     weights: &StaticWeights,
     ids: &[u32],
     dim: usize,
     pad_id: u32,
     mean: &mut [f32],
+    scratch: &mut DedupScratch,
 ) -> Result<(), String> {
     if matches!(weights, StaticWeights::I4 { .. }) && !dim.is_multiple_of(2) {
         return Err(format!("dim {dim} deve ser par para int4"));
@@ -490,56 +987,54 @@ fn pool_mean_l2_into(
     debug_assert_eq!(mean.len(), dim);
     mean.fill(0.0);
     let rows = weights.rows(dim);
-    let mut count = 0usize;
-    for &id in ids {
-        if id == pad_id {
-            continue;
+    let avx2 = detect_avx2_fma();
+
+    let count = if ids.len() >= DEDUP_THRESHOLD {
+        let count = scratch.build(ids, pad_id, rows)?;
+        let uniq = &scratch.unique;
+        let n_uniq = uniq.len();
+        for (i, &(id, cnt)) in uniq.iter().enumerate() {
+            if i + PREFETCH_DIST < n_uniq {
+                prefetch_row(weights, uniq[i + PREFETCH_DIST].0 as usize, dim);
+            }
+            accum_row(weights, id as usize, cnt as f32, dim, mean, avx2);
         }
-        let row = id as usize;
-        if row >= rows {
-            return Err(format!("token id {id} fora das embeddings ({rows} linhas)"));
+        count
+    } else {
+        let mut count = 0usize;
+        for (i, &id) in ids.iter().enumerate() {
+            if id == pad_id {
+                continue;
+            }
+            let row = id as usize;
+            if row >= rows {
+                return Err(format!("token id {id} fora das embeddings ({rows} linhas)"));
+            }
+            if let Some(&next_id) = ids.get(i + PREFETCH_DIST) {
+                let nr = next_id as usize;
+                if next_id != pad_id && nr < rows {
+                    prefetch_row(weights, nr, dim);
+                }
+            }
+            accum_row(weights, row, 1.0, dim, mean, avx2);
+            count += 1;
         }
-        match weights {
-            StaticWeights::F32(w) => {
-                let base = row * dim;
-                for (m, w) in mean.iter_mut().zip(&w[base..base + dim]) {
-                    *m += *w;
-                }
-            }
-            StaticWeights::I8 { q, scales } => {
-                let base = row * dim;
-                let scale = scales[row];
-                for (m, q) in mean.iter_mut().zip(&q[base..base + dim]) {
-                    *m += *q as f32 * scale;
-                }
-            }
-            StaticWeights::I4 { q, scales } => {
-                let base = row * (dim / 2);
-                let scale = scales[row];
-                for (j, &byte) in q[base..base + dim / 2].iter().enumerate() {
-                    mean[2 * j] += sign4(byte) as f32 * scale;
-                    mean[2 * j + 1] += sign4(byte >> 4) as f32 * scale;
-                }
-            }
-            StaticWeights::I2 { q, codebooks } => {
-                let base = row * (dim / 4);
-                let cb = &codebooks[row * 4..row * 4 + 4];
-                for (j, &byte) in q[base..base + dim / 4].iter().enumerate() {
-                    for k in 0..4 {
-                        let code = ((byte >> (2 * k)) & 0x03) as usize;
-                        mean[4 * j + k] += cb[code];
-                    }
-                }
-            }
-        }
-        count += 1;
-    }
+        count
+    };
+
+    // No linear puro, `L2(sum / count) == L2(sum)`: pula a passada extra de divisao.
     if count > 0 {
-        let inv = 1.0 / count as f32;
-        mean.iter_mut().for_each(|v| *v *= inv);
         l2_normalize(mean);
     }
     Ok(())
+}
+
+fn l2_normalize(v: &mut [f32]) {
+    let norm = ops::dot_f32(v, v).sqrt();
+    if norm > 0.0 {
+        let inv = 1.0 / norm;
+        v.iter_mut().for_each(|x| *x *= inv);
+    }
 }
 
 #[cfg(test)]
@@ -550,16 +1045,9 @@ fn pool_mean_l2(
     pad_id: u32,
 ) -> Result<Vec<f32>, String> {
     let mut mean = vec![0f32; dim];
-    pool_mean_l2_into(weights, ids, dim, pad_id, &mut mean)?;
+    let mut scratch = DedupScratch::new();
+    pool_l2_into(weights, ids, dim, pad_id, &mut mean, &mut scratch)?;
     Ok(mean)
-}
-
-fn l2_normalize(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        let inv = 1.0 / norm;
-        v.iter_mut().for_each(|x| *x *= inv);
-    }
 }
 
 #[cfg(test)]
@@ -643,11 +1131,89 @@ mod tests {
 
     #[test]
     fn pool_into_clears_previous_buffer_contents() {
+        let mut scratch = DedupScratch::new();
         let mut buf = vec![99.0, -42.0];
-        pool_mean_l2_into(&f32_weights(), &[], 2, 1, &mut buf).unwrap();
+        pool_l2_into(&f32_weights(), &[], 2, 1, &mut buf, &mut scratch).unwrap();
         assert_eq!(buf, vec![0.0, 0.0]);
         buf = vec![99.0, -42.0];
-        pool_mean_l2_into(&f32_weights(), &[0, 2], 2, 1, &mut buf).unwrap();
+        pool_l2_into(&f32_weights(), &[0, 2], 2, 1, &mut buf, &mut scratch).unwrap();
         assert_eq!(buf, pool_mean_l2(&f32_weights(), &[0, 2], 2, 1).unwrap());
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_across_aligned_and_tail_dims() {
+        let avx2 = detect_avx2_fma();
+        for dim in [18usize, 64, 384, 390] {
+            let src_f32: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let src_i8: Vec<i8> = (0..dim)
+                .map(|i| ((i as i32 * 37) % 255 - 127) as i8)
+                .collect();
+            let src_i4: Vec<u8> = (0..dim / 2).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+            let scale = 0.0173f32;
+
+            let mut d_simd = vec![0.25f32; dim];
+            let mut d_ref = vec![0.25f32; dim];
+            add_scaled_f32(&mut d_simd, &src_f32, scale, avx2);
+            add_scaled_f32_scalar(&mut d_ref, &src_f32, scale);
+            for (a, b) in d_simd.iter().zip(&d_ref) {
+                assert!((a - b).abs() < 1e-6, "f32 dim={dim}: {a} != {b}");
+            }
+
+            d_simd.fill(-0.15);
+            d_ref.fill(-0.15);
+            add_scaled_i8(&mut d_simd, &src_i8, scale, avx2);
+            add_scaled_i8_scalar(&mut d_ref, &src_i8, scale);
+            for (a, b) in d_simd.iter().zip(&d_ref) {
+                assert!((a - b).abs() < 1e-6, "i8 dim={dim}: {a} != {b}");
+            }
+
+            d_simd.fill(0.4);
+            d_ref.fill(0.4);
+            add_scaled_i4(&mut d_simd, &src_i4, scale, avx2);
+            add_scaled_i4_scalar(&mut d_ref, &src_i4, scale);
+            for (a, b) in d_simd.iter().zip(&d_ref) {
+                assert!((a - b).abs() < 1e-6, "i4 dim={dim}: {a} != {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn dedup_pooling_matches_direct_sum_with_repeats_and_pad() {
+        let dim = 384usize;
+        let rows = 128usize;
+        let q: Vec<i8> = (0..rows * dim)
+            .map(|i| ((i as i32 * 19 + 7) % 255 - 127) as i8)
+            .collect();
+        let scales: Vec<f32> = (0..rows).map(|r| 0.005 + (r as f32) * 0.0002).collect();
+        let weights = StaticWeights::I8 {
+            q: q.clone(),
+            scales: scales.clone(),
+        };
+
+        // 512 tokens com muitas repeticoes e pad_id=1 misturado (> DEDUP_THRESHOLD)
+        let ids: Vec<u32> = (0..512).map(|i| ((i * 13) % 40) as u32).collect();
+        let got = pool_mean_l2(&weights, &ids, dim, 1).unwrap();
+
+        let mut naive = vec![0f32; dim];
+        for &id in &ids {
+            if id == 1 {
+                continue;
+            }
+            let r = id as usize;
+            let sc = scales[r];
+            for j in 0..dim {
+                naive[j] += q[r * dim + j] as f32 * sc;
+            }
+        }
+        l2_normalize(&mut naive);
+
+        let max_abs = got
+            .iter()
+            .zip(&naive)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cos = ops::dot_f32(&got, &naive);
+        assert!(max_abs < 1e-5, "max_abs={max_abs}");
+        assert!(cos > 0.999_999, "cos={cos}");
     }
 }
