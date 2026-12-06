@@ -900,21 +900,36 @@ pub fn linear_q8(
     out: &mut [f32],
     pool: &ThreadPool,
 ) {
+    linear_q8_cols(act, w, bias, w.rows, out, pool);
+}
+
+/// Computa apenas as primeiras `n_out` colunas de saida (`n_out <= w.rows`, para corte MRL sem copia),
+/// escrevendo em `out[r * w.rows .. r * w.rows + n_out]`.
+pub fn linear_q8_cols(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    bias: Option<&[f32]>,
+    n_out: usize,
+    out: &mut [f32],
+    pool: &ThreadPool,
+) {
     let (m, n, k) = (act.rows, w.rows, w.cols);
     debug_assert_eq!(act.cols, k);
     debug_assert_eq!(m * n, out.len());
-    if m == 0 || n == 0 {
+    debug_assert!(n_out <= n);
+    debug_assert!(n_out == n || n_out.is_multiple_of(4));
+    if m == 0 || n_out == 0 {
         return;
     }
 
-    if m * n * k < 65_536 || pool.num_threads() == 1 {
-        gemm_q8_panels(act, w, bias, out, 0, n);
+    if m * n_out * k < 65_536 || pool.num_threads() == 1 {
+        gemm_q8_panels(act, w, bias, out, 0, n_out);
         return;
     }
 
     let b_ptr = bias.map_or(0usize, |b| b.as_ptr() as usize);
     let o_ptr = out.as_mut_ptr() as usize;
-    let panels_n = n.div_ceil(4);
+    let panels_n = n_out.div_ceil(4);
     let chunk_p = (panels_n / (pool.num_threads() * 4)).clamp(2, 8);
     // Garante chunk par quando possivel para habilitar pares de paineis (4x8) no kernel i8mm
     let chunk_p = if panels_n >= 4 && chunk_p > 1 {
@@ -925,7 +940,7 @@ pub fn linear_q8(
 
     pool.parallel_chunks(panels_n, chunk_p, |p0, p1| {
         let c0 = p0 * 4;
-        let c1 = (p1 * 4).min(n);
+        let c1 = (p1 * 4).min(n_out);
         // SAFETY: colunas [c0..c1) sao disjuntas por bloco atomico.
         unsafe {
             let bs = (b_ptr != 0).then(|| std::slice::from_raw_parts(b_ptr as *const f32, n));
@@ -943,6 +958,48 @@ fn gemm_q8_panels(
     c0: usize,
     c1: usize,
 ) {
+    if let Some(rs) = w.row_scales.as_deref() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if w.layout == Q8Layout::Packed4I8mm && std::arch::is_aarch64_feature_detected!("i8mm")
+            {
+                // SAFETY: neon e i8mm verificados em runtime e layout Packed4I8mm validado.
+                unsafe { gemm_q8_neon_i8mm_per_row(act, w, rs, bias, out, c0, c1) };
+                return;
+            }
+            if w.layout == Q8Layout::Packed4 && std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: neon e dotprod verificados em runtime.
+                unsafe { gemm_q8_neon_packed4_dotprod_per_row(act, w, rs, bias, out, c0, c1) };
+                return;
+            }
+            if w.layout == Q8Layout::RowMajor && std::arch::is_aarch64_feature_detected!("dotprod")
+            {
+                // SAFETY: neon e dotprod verificados em runtime.
+                unsafe { gemm_q8_neon_rowmajor_dotprod_per_row(act, w, rs, bias, out, c0, c1) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: avx2 verificado em runtime.
+                match w.layout {
+                    Q8Layout::Packed4 => {
+                        unsafe { gemm_q8_avx2_packed4_per_row(act, w, rs, bias, out, c0, c1) };
+                        return;
+                    }
+                    Q8Layout::RowMajor => {
+                        unsafe { gemm_q8_avx2_rowmajor_per_row(act, w, rs, bias, out, c0, c1) };
+                        return;
+                    }
+                    Q8Layout::Packed4I8mm => {}
+                }
+            }
+        }
+        gemm_q8_scalar(act, w, bias, out, c0, c1);
+        return;
+    }
+
     #[cfg(target_arch = "aarch64")]
     {
         if w.layout == Q8Layout::Packed4I8mm && std::arch::is_aarch64_feature_detected!("i8mm") {
@@ -991,24 +1048,39 @@ fn gemm_q8_scalar(
     c1: usize,
 ) {
     let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let row_scales = w.row_scales.as_deref();
     match w.layout {
         Q8Layout::RowMajor => {
             for r in 0..m {
                 let xs = &act.scales[r * bpr..(r + 1) * bpr];
                 let xq = &act.quants[r * k..(r + 1) * k];
                 for j in c0..c1 {
-                    let ws = &w.scales[j * bpr..(j + 1) * bpr];
                     let wq = &w.quants[j * k..(j + 1) * k];
-                    let mut sum = bias.map_or(0.0, |b| b[j]);
-                    for b in 0..bpr {
-                        let off = b * Q8_BLOCK;
-                        let mut isum = 0i32;
-                        for i in 0..Q8_BLOCK {
-                            isum += i32::from(xq[off + i]) * i32::from(wq[off + i]);
+                    let bj = bias.map_or(0.0, |b| b[j]);
+                    if let Some(rs) = row_scales {
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let off = b * Q8_BLOCK;
+                            let mut isum = 0i32;
+                            for i in 0..Q8_BLOCK {
+                                isum += i32::from(xq[off + i]) * i32::from(wq[off + i]);
+                            }
+                            acc = (isum as f32).mul_add(xs[b], acc);
                         }
-                        sum = (isum as f32).mul_add(xs[b] * f16_to_f32(ws[b]), sum);
+                        out[r * n + j] = acc.mul_add(rs[j], bj);
+                    } else {
+                        let ws = &w.scales[j * bpr..(j + 1) * bpr];
+                        let mut sum = bj;
+                        for b in 0..bpr {
+                            let off = b * Q8_BLOCK;
+                            let mut isum = 0i32;
+                            for i in 0..Q8_BLOCK {
+                                isum += i32::from(xq[off + i]) * i32::from(wq[off + i]);
+                            }
+                            sum = (isum as f32).mul_add(xs[b] * f16_to_f32(ws[b]), sum);
+                        }
+                        out[r * n + j] = sum;
                     }
-                    out[r * n + j] = sum;
                 }
             }
         }
@@ -1035,17 +1107,30 @@ fn gemm_q8_scalar(
                 for r in 0..m {
                     let xs = &act.scales[r * bpr..(r + 1) * bpr];
                     let xq = &act.quants[r * k..(r + 1) * k];
-                    let mut sum = bj;
-                    for b in 0..bpr {
-                        let off = b * Q8_BLOCK;
-                        let mut isum = 0i32;
-                        for i in 0..Q8_BLOCK {
-                            isum += i32::from(xq[off + i]) * i32::from(wrow[off + i]);
+                    if let Some(rs) = row_scales {
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let off = b * Q8_BLOCK;
+                            let mut isum = 0i32;
+                            for i in 0..Q8_BLOCK {
+                                isum += i32::from(xq[off + i]) * i32::from(wrow[off + i]);
+                            }
+                            acc = (isum as f32).mul_add(xs[b], acc);
                         }
-                        sum = (isum as f32)
-                            .mul_add(xs[b] * f16_to_f32(w.scales[ps + b * 4 + ri]), sum);
+                        out[r * n + j] = acc.mul_add(rs[j], bj);
+                    } else {
+                        let mut sum = bj;
+                        for b in 0..bpr {
+                            let off = b * Q8_BLOCK;
+                            let mut isum = 0i32;
+                            for i in 0..Q8_BLOCK {
+                                isum += i32::from(xq[off + i]) * i32::from(wrow[off + i]);
+                            }
+                            sum = (isum as f32)
+                                .mul_add(xs[b] * f16_to_f32(w.scales[ps + b * 4 + ri]), sum);
+                        }
+                        out[r * n + j] = sum;
                     }
-                    out[r * n + j] = sum;
                 }
             }
         }
@@ -1094,8 +1179,8 @@ unsafe fn gemm_q8_neon_i8mm(
     let zero_i32 = vdupq_n_s32(0);
 
     // Pre-converte escalas FP16 -> pares [d0, d1, d0, d1] e [d2, d3, d2, d3] uma vez por painel
-    let mut dw_stack = [vdupq_n_f32(0.0); 256]; // suporta ate 4 paineis * 64 blocos (K=2048)
-    let mut dw_heap = if bpr * 4 > 256 {
+    let mut dw_stack = [vdupq_n_f32(0.0); 384]; // suporta ate 4 paineis * 96 blocos (K=3072)
+    let mut dw_heap = if bpr * 4 > 384 {
         vec![vdupq_n_f32(0.0); bpr * 4]
     } else {
         Vec::new()
@@ -1111,7 +1196,7 @@ unsafe fn gemm_q8_neon_i8mm(
         let ws0 = wsp.add(p0 * bpr * 4);
         let ws1 = wsp.add(p1 * bpr * 4);
 
-        let dws: &mut [float32x4_t] = if bpr * 4 <= 256 {
+        let dws: &mut [float32x4_t] = if bpr * 4 <= 384 {
             &mut dw_stack[..bpr * 4]
         } else {
             &mut dw_heap[..bpr * 4]
@@ -1303,7 +1388,7 @@ unsafe fn gemm_q8_neon_i8mm(
         let p0 = j / 4;
         let wp0 = wqp.add(p0 * k * 4);
         let ws0 = wsp.add(p0 * bpr * 4);
-        let dws: &mut [float32x4_t] = if bpr * 2 <= 256 {
+        let dws: &mut [float32x4_t] = if bpr * 2 <= 384 {
             &mut dw_stack[..bpr * 2]
         } else {
             &mut dw_heap[..bpr * 2]
@@ -1656,6 +1741,520 @@ unsafe fn gemm_q8_avx2_rowmajor(
     }
 }
 
+/// Microkernel ARM64 `i8mm` (`smmla`) 4x8 e 4x4 para matrizes com escala F32 por linha:
+/// zero `f16_to_f32`, metade das ops de escala no loop em K, aplica `row_scales` uma vez no epilogo.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+unsafe fn gemm_q8_neon_i8mm_per_row(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    rs: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    c0: usize,
+    c1: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(c0.is_multiple_of(4) && c1.is_multiple_of(4));
+    let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let (xip, xsp, wqp, op) = (
+        act.quants_i8mm.as_ptr(),
+        act.scales.as_ptr(),
+        w.quants.as_ptr(),
+        out.as_mut_ptr(),
+    );
+    let zero_i32 = vdupq_n_s32(0);
+
+    let mut j = c0;
+    while j + 8 <= c1 {
+        let p0 = j / 4;
+        let p1 = p0 + 1;
+        let wp0 = wqp.add(p0 * k * 4);
+        let wp1 = wqp.add(p1 * k * 4);
+        let rw0 = vld1q_f32([rs[j], rs[j + 1], rs[j], rs[j + 1]].as_ptr());
+        let rw1 = vld1q_f32([rs[j + 2], rs[j + 3], rs[j + 2], rs[j + 3]].as_ptr());
+        let rw2 = vld1q_f32([rs[j + 4], rs[j + 5], rs[j + 4], rs[j + 5]].as_ptr());
+        let rw3 = vld1q_f32([rs[j + 6], rs[j + 7], rs[j + 6], rs[j + 7]].as_ptr());
+        let (bv0, bv1) = match bias {
+            Some(b) => (
+                vld1q_f32(b.as_ptr().add(j)),
+                vld1q_f32(b.as_ptr().add(j + 4)),
+            ),
+            None => (vdupq_n_f32(0.0), vdupq_n_f32(0.0)),
+        };
+
+        let mut r = 0;
+        while r + 4 <= m {
+            let pair0 = r / 2;
+            let xp0 = xip.add(pair0 * 2 * k);
+            let xp1 = xip.add((pair0 + 1) * 2 * k);
+            let (xs0, xs1, xs2, xs3) = (
+                xsp.add(r * bpr),
+                xsp.add((r + 1) * bpr),
+                xsp.add((r + 2) * bpr),
+                xsp.add((r + 3) * bpr),
+            );
+            let (mut f00, mut f01, mut f02, mut f03) = (
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            );
+            let (mut f10, mut f11, mut f12, mut f13) = (
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            );
+
+            for b in 0..bpr {
+                let (mut c00, mut c01, mut c02, mut c03) = (zero_i32, zero_i32, zero_i32, zero_i32);
+                let (mut c10, mut c11, mut c12, mut c13) = (zero_i32, zero_i32, zero_i32, zero_i32);
+                let (xb, wb) = (b * 64, b * 128);
+                for s in 0..4 {
+                    let a0 = vld1q_s8(xp0.add(xb + s * 16));
+                    let a1 = vld1q_s8(xp1.add(xb + s * 16));
+                    let woff = wb + s * 32;
+                    let w0 = vld1q_s8(wp0.add(woff));
+                    let w1 = vld1q_s8(wp0.add(woff + 16));
+                    let w2 = vld1q_s8(wp1.add(woff));
+                    let w3 = vld1q_s8(wp1.add(woff + 16));
+                    c00 = smmla(c00, a0, w0);
+                    c01 = smmla(c01, a0, w1);
+                    c02 = smmla(c02, a0, w2);
+                    c03 = smmla(c03, a0, w3);
+                    c10 = smmla(c10, a1, w0);
+                    c11 = smmla(c11, a1, w1);
+                    c12 = smmla(c12, a1, w2);
+                    c13 = smmla(c13, a1, w3);
+                }
+                let dx01 = vcombine_f32(vdup_n_f32(*xs0.add(b)), vdup_n_f32(*xs1.add(b)));
+                let dx23 = vcombine_f32(vdup_n_f32(*xs2.add(b)), vdup_n_f32(*xs3.add(b)));
+                f00 = vfmaq_f32(f00, vcvtq_f32_s32(c00), dx01);
+                f01 = vfmaq_f32(f01, vcvtq_f32_s32(c01), dx01);
+                f02 = vfmaq_f32(f02, vcvtq_f32_s32(c02), dx01);
+                f03 = vfmaq_f32(f03, vcvtq_f32_s32(c03), dx01);
+                f10 = vfmaq_f32(f10, vcvtq_f32_s32(c10), dx23);
+                f11 = vfmaq_f32(f11, vcvtq_f32_s32(c11), dx23);
+                f12 = vfmaq_f32(f12, vcvtq_f32_s32(c12), dx23);
+                f13 = vfmaq_f32(f13, vcvtq_f32_s32(c13), dx23);
+            }
+            f00 = vmulq_f32(f00, rw0);
+            f01 = vmulq_f32(f01, rw1);
+            f02 = vmulq_f32(f02, rw2);
+            f03 = vmulq_f32(f03, rw3);
+            f10 = vmulq_f32(f10, rw0);
+            f11 = vmulq_f32(f11, rw1);
+            f12 = vmulq_f32(f12, rw2);
+            f13 = vmulq_f32(f13, rw3);
+
+            vst1q_f32(
+                op.add(r * n + j),
+                vaddq_f32(vcombine_f32(vget_low_f32(f00), vget_low_f32(f01)), bv0),
+            );
+            vst1q_f32(
+                op.add(r * n + j + 4),
+                vaddq_f32(vcombine_f32(vget_low_f32(f02), vget_low_f32(f03)), bv1),
+            );
+            vst1q_f32(
+                op.add((r + 1) * n + j),
+                vaddq_f32(vcombine_f32(vget_high_f32(f00), vget_high_f32(f01)), bv0),
+            );
+            vst1q_f32(
+                op.add((r + 1) * n + j + 4),
+                vaddq_f32(vcombine_f32(vget_high_f32(f02), vget_high_f32(f03)), bv1),
+            );
+            vst1q_f32(
+                op.add((r + 2) * n + j),
+                vaddq_f32(vcombine_f32(vget_low_f32(f10), vget_low_f32(f11)), bv0),
+            );
+            vst1q_f32(
+                op.add((r + 2) * n + j + 4),
+                vaddq_f32(vcombine_f32(vget_low_f32(f12), vget_low_f32(f13)), bv1),
+            );
+            vst1q_f32(
+                op.add((r + 3) * n + j),
+                vaddq_f32(vcombine_f32(vget_high_f32(f10), vget_high_f32(f11)), bv0),
+            );
+            vst1q_f32(
+                op.add((r + 3) * n + j + 4),
+                vaddq_f32(vcombine_f32(vget_high_f32(f12), vget_high_f32(f13)), bv1),
+            );
+            r += 4;
+        }
+        while r < m {
+            let pair = r / 2;
+            let has_r1 = r + 1 < m;
+            let xp0 = xip.add(pair * 2 * k);
+            let xs0 = xsp.add(r * bpr);
+            let xs1 = if has_r1 { xsp.add((r + 1) * bpr) } else { xs0 };
+            let (mut f00, mut f01, mut f02, mut f03) = (
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            );
+            for b in 0..bpr {
+                let (mut c00, mut c01, mut c02, mut c03) = (zero_i32, zero_i32, zero_i32, zero_i32);
+                let (xb, wb) = (b * 64, b * 128);
+                for s in 0..4 {
+                    let a0 = vld1q_s8(xp0.add(xb + s * 16));
+                    let woff = wb + s * 32;
+                    c00 = smmla(c00, a0, vld1q_s8(wp0.add(woff)));
+                    c01 = smmla(c01, a0, vld1q_s8(wp0.add(woff + 16)));
+                    c02 = smmla(c02, a0, vld1q_s8(wp1.add(woff)));
+                    c03 = smmla(c03, a0, vld1q_s8(wp1.add(woff + 16)));
+                }
+                let dx01 = vcombine_f32(vdup_n_f32(*xs0.add(b)), vdup_n_f32(*xs1.add(b)));
+                f00 = vfmaq_f32(f00, vcvtq_f32_s32(c00), dx01);
+                f01 = vfmaq_f32(f01, vcvtq_f32_s32(c01), dx01);
+                f02 = vfmaq_f32(f02, vcvtq_f32_s32(c02), dx01);
+                f03 = vfmaq_f32(f03, vcvtq_f32_s32(c03), dx01);
+            }
+            f00 = vmulq_f32(f00, rw0);
+            f01 = vmulq_f32(f01, rw1);
+            f02 = vmulq_f32(f02, rw2);
+            f03 = vmulq_f32(f03, rw3);
+            vst1q_f32(
+                op.add(r * n + j),
+                vaddq_f32(vcombine_f32(vget_low_f32(f00), vget_low_f32(f01)), bv0),
+            );
+            vst1q_f32(
+                op.add(r * n + j + 4),
+                vaddq_f32(vcombine_f32(vget_low_f32(f02), vget_low_f32(f03)), bv1),
+            );
+            if has_r1 {
+                vst1q_f32(
+                    op.add((r + 1) * n + j),
+                    vaddq_f32(vcombine_f32(vget_high_f32(f00), vget_high_f32(f01)), bv0),
+                );
+                vst1q_f32(
+                    op.add((r + 1) * n + j + 4),
+                    vaddq_f32(vcombine_f32(vget_high_f32(f02), vget_high_f32(f03)), bv1),
+                );
+            }
+            r += 2;
+        }
+        j += 8;
+    }
+
+    while j + 4 <= c1 {
+        let p0 = j / 4;
+        let wp0 = wqp.add(p0 * k * 4);
+        let rw0 = vld1q_f32([rs[j], rs[j + 1], rs[j], rs[j + 1]].as_ptr());
+        let rw1 = vld1q_f32([rs[j + 2], rs[j + 3], rs[j + 2], rs[j + 3]].as_ptr());
+        let bv0 = match bias {
+            Some(b) => vld1q_f32(b.as_ptr().add(j)),
+            None => vdupq_n_f32(0.0),
+        };
+        let mut r = 0;
+        while r < m {
+            let pair = r / 2;
+            let has_r1 = r + 1 < m;
+            let xp0 = xip.add(pair * 2 * k);
+            let xs0 = xsp.add(r * bpr);
+            let xs1 = if has_r1 { xsp.add((r + 1) * bpr) } else { xs0 };
+            let (mut f00, mut f01) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            for b in 0..bpr {
+                let (mut c00, mut c01) = (zero_i32, zero_i32);
+                let (xb, wb) = (b * 64, b * 128);
+                for s in 0..4 {
+                    let a0 = vld1q_s8(xp0.add(xb + s * 16));
+                    let woff = wb + s * 32;
+                    c00 = smmla(c00, a0, vld1q_s8(wp0.add(woff)));
+                    c01 = smmla(c01, a0, vld1q_s8(wp0.add(woff + 16)));
+                }
+                let dx01 = vcombine_f32(vdup_n_f32(*xs0.add(b)), vdup_n_f32(*xs1.add(b)));
+                f00 = vfmaq_f32(f00, vcvtq_f32_s32(c00), dx01);
+                f01 = vfmaq_f32(f01, vcvtq_f32_s32(c01), dx01);
+            }
+            f00 = vmulq_f32(f00, rw0);
+            f01 = vmulq_f32(f01, rw1);
+            vst1q_f32(
+                op.add(r * n + j),
+                vaddq_f32(vcombine_f32(vget_low_f32(f00), vget_low_f32(f01)), bv0),
+            );
+            if has_r1 {
+                vst1q_f32(
+                    op.add((r + 1) * n + j),
+                    vaddq_f32(vcombine_f32(vget_high_f32(f00), vget_high_f32(f01)), bv0),
+                );
+            }
+            r += 2;
+        }
+        j += 4;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn gemm_q8_neon_packed4_dotprod_per_row(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    rs: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    c0: usize,
+    c1: usize,
+) {
+    use std::arch::aarch64::*;
+    let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let (xqp, xsp, wqp, op) = (
+        act.quants.as_ptr(),
+        act.scales.as_ptr(),
+        w.quants.as_ptr(),
+        out.as_mut_ptr(),
+    );
+    let zero_i32 = vdupq_n_s32(0);
+
+    let mut j = c0;
+    while j + 4 <= c1 {
+        let p = j / 4;
+        let wp = wqp.add(p * k * 4);
+        let rw = vld1q_f32(rs.as_ptr().add(j));
+        let bv = match bias {
+            Some(b) => vld1q_f32(b.as_ptr().add(j)),
+            None => vdupq_n_f32(0.0),
+        };
+        let mut r = 0;
+        while r + 4 <= m {
+            let xr_q = [
+                xqp.add(r * k),
+                xqp.add((r + 1) * k),
+                xqp.add((r + 2) * k),
+                xqp.add((r + 3) * k),
+            ];
+            let xr_s = [
+                xsp.add(r * bpr),
+                xsp.add((r + 1) * bpr),
+                xsp.add((r + 2) * bpr),
+                xsp.add((r + 3) * bpr),
+            ];
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            for b in 0..bpr {
+                let (off, woff) = (b * 32, b * 128);
+                let w0l = vld1q_s8(wp.add(woff));
+                let w0h = vld1q_s8(wp.add(woff + 16));
+                let w1l = vld1q_s8(wp.add(woff + 32));
+                let w1h = vld1q_s8(wp.add(woff + 48));
+                let w2l = vld1q_s8(wp.add(woff + 64));
+                let w2h = vld1q_s8(wp.add(woff + 80));
+                let w3l = vld1q_s8(wp.add(woff + 96));
+                let w3h = vld1q_s8(wp.add(woff + 112));
+                for ri in 0..4 {
+                    let xl = vld1q_s8(xr_q[ri].add(off));
+                    let xh = vld1q_s8(xr_q[ri].add(off + 16));
+                    let d0 = vdotq_s32(vdotq_s32(zero_i32, xl, w0l), xh, w0h);
+                    let d1 = vdotq_s32(vdotq_s32(zero_i32, xl, w1l), xh, w1h);
+                    let d2 = vdotq_s32(vdotq_s32(zero_i32, xl, w2l), xh, w2h);
+                    let d3 = vdotq_s32(vdotq_s32(zero_i32, xl, w3l), xh, w3h);
+                    let sums = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                    acc[ri] = vfmaq_n_f32(acc[ri], vcvtq_f32_s32(sums), *xr_s[ri].add(b));
+                }
+            }
+            for (ri, &a) in acc.iter().enumerate() {
+                vst1q_f32(op.add((r + ri) * n + j), vfmaq_f32(bv, a, rw));
+            }
+            r += 4;
+        }
+        while r < m {
+            let (xq, xs) = (xqp.add(r * k), xsp.add(r * bpr));
+            let mut acc = vdupq_n_f32(0.0);
+            for b in 0..bpr {
+                let (off, woff) = (b * 32, b * 128);
+                let xl = vld1q_s8(xq.add(off));
+                let xh = vld1q_s8(xq.add(off + 16));
+                let d0 = vdotq_s32(
+                    vdotq_s32(zero_i32, xl, vld1q_s8(wp.add(woff))),
+                    xh,
+                    vld1q_s8(wp.add(woff + 16)),
+                );
+                let d1 = vdotq_s32(
+                    vdotq_s32(zero_i32, xl, vld1q_s8(wp.add(woff + 32))),
+                    xh,
+                    vld1q_s8(wp.add(woff + 48)),
+                );
+                let d2 = vdotq_s32(
+                    vdotq_s32(zero_i32, xl, vld1q_s8(wp.add(woff + 64))),
+                    xh,
+                    vld1q_s8(wp.add(woff + 80)),
+                );
+                let d3 = vdotq_s32(
+                    vdotq_s32(zero_i32, xl, vld1q_s8(wp.add(woff + 96))),
+                    xh,
+                    vld1q_s8(wp.add(woff + 112)),
+                );
+                let sums = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                acc = vfmaq_n_f32(acc, vcvtq_f32_s32(sums), *xs.add(b));
+            }
+            vst1q_f32(op.add(r * n + j), vfmaq_f32(bv, acc, rw));
+            r += 1;
+        }
+        j += 4;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn gemm_q8_neon_rowmajor_dotprod_per_row(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    rs: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    c0: usize,
+    c1: usize,
+) {
+    use std::arch::aarch64::*;
+    let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let zero_i32 = vdupq_n_s32(0);
+    for j in c0..c1 {
+        let wq = w.quants.as_ptr().add(j * k);
+        let rw = rs[j];
+        let bj = bias.map_or(0.0, |b| b[j]);
+        for r in 0..m {
+            let xq = act.quants.as_ptr().add(r * k);
+            let xs = act.scales.as_ptr().add(r * bpr);
+            let mut acc = 0.0f32;
+            for b in 0..bpr {
+                let off = b * 32;
+                let d = vdotq_s32(
+                    vdotq_s32(zero_i32, vld1q_s8(xq.add(off)), vld1q_s8(wq.add(off))),
+                    vld1q_s8(xq.add(off + 16)),
+                    vld1q_s8(wq.add(off + 16)),
+                );
+                acc = (vaddvq_s32(d) as f32).mul_add(*xs.add(b), acc);
+            }
+            out[r * n + j] = acc.mul_add(rw, bj);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gemm_q8_avx2_packed4_per_row(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    rs: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    c0: usize,
+    c1: usize,
+) {
+    use std::arch::x86_64::*;
+    let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let ones16 = _mm256_set1_epi16(1);
+    let hsum_i32 = |v: __m256i| -> i32 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256(v, 1);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0b10_11_00_01));
+        let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b01_00_11_10));
+        _mm_cvtsi128_si32(s1)
+    };
+
+    let mut j = c0;
+    while j + 4 <= c1 {
+        let p = j / 4;
+        let wp = w.quants.as_ptr().add(p * k * 4);
+        let rw = [rs[j], rs[j + 1], rs[j + 2], rs[j + 3]];
+        let b0 = bias.map_or([0.0; 4], |b| [b[j], b[j + 1], b[j + 2], b[j + 3]]);
+
+        let mut r = 0;
+        while r + 4 <= m {
+            let mut acc = [[0.0f32; 4]; 4];
+            for b in 0..bpr {
+                let (off, woff) = (b * 32, b * 128);
+                let vw = [
+                    _mm256_loadu_si256(wp.add(woff) as *const __m256i),
+                    _mm256_loadu_si256(wp.add(woff + 32) as *const __m256i),
+                    _mm256_loadu_si256(wp.add(woff + 64) as *const __m256i),
+                    _mm256_loadu_si256(wp.add(woff + 96) as *const __m256i),
+                ];
+                for ri in 0..4 {
+                    let vx = _mm256_loadu_si256(
+                        act.quants.as_ptr().add((r + ri) * k + off) as *const __m256i
+                    );
+                    let ax = _mm256_sign_epi8(vx, vx);
+                    let dx = act.scales[(r + ri) * bpr + b];
+                    for ci in 0..4 {
+                        let sw = _mm256_sign_epi8(vw[ci], vx);
+                        let isum =
+                            hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ax, sw), ones16));
+                        acc[ri][ci] = (isum as f32).mul_add(dx, acc[ri][ci]);
+                    }
+                }
+            }
+            for ri in 0..4 {
+                for ci in 0..4 {
+                    out[(r + ri) * n + j + ci] = acc[ri][ci].mul_add(rw[ci], b0[ci]);
+                }
+            }
+            r += 4;
+        }
+        while r < m {
+            let mut acc = [0.0f32; 4];
+            for b in 0..bpr {
+                let (off, woff) = (b * 32, b * 128);
+                let vx = _mm256_loadu_si256(act.quants.as_ptr().add(r * k + off) as *const __m256i);
+                let ax = _mm256_sign_epi8(vx, vx);
+                let dx = act.scales[r * bpr + b];
+                for ci in 0..4 {
+                    let vw = _mm256_loadu_si256(wp.add(woff + ci * 32) as *const __m256i);
+                    let sw = _mm256_sign_epi8(vw, vx);
+                    let isum = hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ax, sw), ones16));
+                    acc[ci] = (isum as f32).mul_add(dx, acc[ci]);
+                }
+            }
+            for ci in 0..4 {
+                out[r * n + j + ci] = acc[ci].mul_add(rw[ci], b0[ci]);
+            }
+            r += 1;
+        }
+        j += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gemm_q8_avx2_rowmajor_per_row(
+    act: &ActQ8,
+    w: &Q8Matrix,
+    rs: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    c0: usize,
+    c1: usize,
+) {
+    use std::arch::x86_64::*;
+    let (m, n, k, bpr) = (act.rows, w.rows, w.cols, w.blocks_per_row);
+    let ones16 = _mm256_set1_epi16(1);
+    for r in 0..m {
+        let xq = act.quants.as_ptr().add(r * k);
+        let xs = &act.scales[r * bpr..(r + 1) * bpr];
+        for j in c0..c1 {
+            let wq = w.quants.as_ptr().add(j * k);
+            let bj = bias.map_or(0.0, |b| b[j]);
+            let mut acc = 0.0f32;
+            for b in 0..bpr {
+                let off = b * 32;
+                let vx = _mm256_loadu_si256(xq.add(off) as *const __m256i);
+                let vw = _mm256_loadu_si256(wq.add(off) as *const __m256i);
+                let ax = _mm256_sign_epi8(vx, vx);
+                let sw = _mm256_sign_epi8(vw, vx);
+                let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sw), ones16);
+                let lo = _mm256_castsi256_si128(p32);
+                let hi = _mm256_extracti128_si256(p32, 1);
+                let s4 = _mm_add_epi32(lo, hi);
+                let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0b10_11_00_01));
+                let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b01_00_11_10));
+                acc = (_mm_cvtsi128_si32(s1) as f32).mul_add(xs[b], acc);
+            }
+            out[r * n + j] = acc.mul_add(rs[j], bj);
+        }
+    }
+}
+
 // ============================================================================
 // Operadores fundidos: RMSNorm (+residual +Q8), GeGLU (+Q8), RoPE + transpose head-major
 // ============================================================================
@@ -1800,6 +2399,297 @@ pub fn geglu_q8(
                 let q_all = std::slice::from_raw_parts(q_ptr as *const i8, m * ffn);
                 let qi_all = std::slice::from_raw_parts_mut(qi_ptr as *mut i8, pairs * 2 * ffn);
                 pack_act_pairs_i8mm(q_all, qi_all, m, ffn, bpr, r0, r1);
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Operadores fundidos para Static-DAN (LayerNorm / GELU / residual -> ActQ8)
+// ============================================================================
+
+#[inline]
+fn gelu_row(src: &[f32], dst: &mut [f32]) {
+    let n = src.len();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON obrigatorio em aarch64.
+    unsafe {
+        use std::arch::aarch64::*;
+        let (ps, pd) = (src.as_ptr(), dst.as_mut_ptr());
+        let mut i = 0;
+        while i + 4 <= n {
+            vst1q_f32(pd.add(i), gelu_f32x4_neon(vld1q_f32(ps.add(i))));
+            i += 4;
+        }
+        while i < n {
+            *pd.add(i) = gelu(*ps.add(i));
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..n {
+        dst[i] = gelu(src[i]);
+    }
+}
+
+#[inline]
+fn gelu_add_row(lin: &[f32], res: &[f32], dst: &mut [f32]) {
+    let n = lin.len();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON obrigatorio em aarch64.
+    unsafe {
+        use std::arch::aarch64::*;
+        let (pl, pr, pd) = (lin.as_ptr(), res.as_ptr(), dst.as_mut_ptr());
+        let mut i = 0;
+        while i + 4 <= n {
+            let gv = gelu_f32x4_neon(vld1q_f32(pl.add(i)));
+            vst1q_f32(pd.add(i), vaddq_f32(gv, vld1q_f32(pr.add(i))));
+            i += 4;
+        }
+        while i < n {
+            *pd.add(i) = gelu(*pl.add(i)) + *pr.add(i);
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..n {
+        dst[i] = gelu(lin[i]) + res[i];
+    }
+}
+
+/// LayerNorm in-place em 2 passadas sobre L1: `x[i] = (x[i] - mean) / sqrt(var + eps) * gamma[i] + beta[i]`.
+#[inline]
+fn layer_norm_row_inplace(row: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
+    let d = row.len();
+    let inv_d = 1.0 / d as f32;
+    let mut sum = 0.0f32;
+    for &v in row.iter() {
+        sum += v;
+    }
+    let mean = sum * inv_d;
+    let mut var = 0.0f32;
+    for &v in row.iter() {
+        let diff = v - mean;
+        var = diff.mul_add(diff, var);
+    }
+    let inv_std = 1.0 / (var * inv_d + eps).sqrt();
+    for ((v, &g), &b) in row.iter_mut().zip(gamma).zip(beta) {
+        *v = ((*v - mean) * inv_std).mul_add(g, b);
+    }
+}
+
+/// `out[r] = LayerNorm(lin[r] (+ res[r]))` e quantiza direto para `ActQ8` na mesma barreira.
+#[allow(clippy::too_many_arguments)]
+pub fn add_layer_norm_q8(
+    lin: &[f32],
+    residual: Option<&[f32]>,
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+    out: &mut [f32],
+    act_q8: &mut ActQ8,
+    pool: &ThreadPool,
+) {
+    let d = gamma.len();
+    let m = lin.len() / d;
+    if m == 0 {
+        return;
+    }
+    let i8mm = use_i8mm();
+    act_q8.ensure(m, d);
+    let bpr = act_q8.blocks_per_row;
+    let l_ptr = lin.as_ptr() as usize;
+    let res_ptr = residual.map_or(0usize, |r| r.as_ptr() as usize);
+    let g_ptr = gamma.as_ptr() as usize;
+    let b_ptr = beta.as_ptr() as usize;
+    let o_ptr = out.as_mut_ptr() as usize;
+    let s_ptr = act_q8.scales.as_mut_ptr() as usize;
+    let q_ptr = act_q8.quants.as_mut_ptr() as usize;
+    let qi_ptr = act_q8.quants_i8mm.as_mut_ptr() as usize;
+    let pairs = m.div_ceil(2);
+    let chunk = if m * d < 16_384 { pairs.max(1) } else { 4 };
+
+    pool.parallel_chunks(pairs, chunk, |p0, p1| {
+        let r0 = p0 * 2;
+        let r1 = (p1 * 2).min(m);
+        // SAFETY: linhas [r0..r1) e pares [p0..p1) sao disjuntos por bloco.
+        unsafe {
+            let gm = std::slice::from_raw_parts(g_ptr as *const f32, d);
+            let bt = std::slice::from_raw_parts(b_ptr as *const f32, d);
+            for r in r0..r1 {
+                let lr = std::slice::from_raw_parts((l_ptr as *const f32).add(r * d), d);
+                let orow = std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(r * d), d);
+                if res_ptr != 0 {
+                    let rr = std::slice::from_raw_parts((res_ptr as *const f32).add(r * d), d);
+                    for ((o, &l), &rv) in orow.iter_mut().zip(lr).zip(rr) {
+                        *o = l + rv;
+                    }
+                } else {
+                    orow.copy_from_slice(lr);
+                }
+                layer_norm_row_inplace(orow, gm, bt, eps);
+                let sr = std::slice::from_raw_parts_mut((s_ptr as *mut f32).add(r * bpr), bpr);
+                let qr = std::slice::from_raw_parts_mut((q_ptr as *mut i8).add(r * d), d);
+                quantize_row_q8(orow, sr, qr);
+            }
+            if i8mm {
+                let q_all = std::slice::from_raw_parts(q_ptr as *const i8, m * d);
+                let qi_all = std::slice::from_raw_parts_mut(qi_ptr as *mut i8, pairs * 2 * d);
+                pack_act_pairs_i8mm(q_all, qi_all, m, d, bpr, r0, r1);
+            }
+        }
+    });
+}
+
+/// `out[r] = LayerNorm(x[r])` + quantizacao direta para `ActQ8`.
+pub fn layer_norm_q8(
+    x: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+    out: &mut [f32],
+    act_q8: &mut ActQ8,
+    pool: &ThreadPool,
+) {
+    add_layer_norm_q8(x, None, gamma, beta, eps, out, act_q8, pool);
+}
+
+/// `out[r] = GELU(x[r])` + quantizacao direta para `ActQ8` na mesma barreira.
+pub fn gelu_q8(x: &[f32], d: usize, out: &mut [f32], act_q8: &mut ActQ8, pool: &ThreadPool) {
+    let m = x.len() / d;
+    if m == 0 {
+        return;
+    }
+    let i8mm = use_i8mm();
+    act_q8.ensure(m, d);
+    let bpr = act_q8.blocks_per_row;
+    let x_ptr = x.as_ptr() as usize;
+    let o_ptr = out.as_mut_ptr() as usize;
+    let s_ptr = act_q8.scales.as_mut_ptr() as usize;
+    let q_ptr = act_q8.quants.as_mut_ptr() as usize;
+    let qi_ptr = act_q8.quants_i8mm.as_mut_ptr() as usize;
+    let pairs = m.div_ceil(2);
+    let chunk = if m * d < 16_384 { pairs.max(1) } else { 4 };
+
+    pool.parallel_chunks(pairs, chunk, |p0, p1| {
+        let r0 = p0 * 2;
+        let r1 = (p1 * 2).min(m);
+        unsafe {
+            for r in r0..r1 {
+                let xr = std::slice::from_raw_parts((x_ptr as *const f32).add(r * d), d);
+                let orow = std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(r * d), d);
+                gelu_row(xr, orow);
+                let sr = std::slice::from_raw_parts_mut((s_ptr as *mut f32).add(r * bpr), bpr);
+                let qr = std::slice::from_raw_parts_mut((q_ptr as *mut i8).add(r * d), d);
+                quantize_row_q8(orow, sr, qr);
+            }
+            if i8mm {
+                let q_all = std::slice::from_raw_parts(q_ptr as *const i8, m * d);
+                let qi_all = std::slice::from_raw_parts_mut(qi_ptr as *mut i8, pairs * 2 * d);
+                pack_act_pairs_i8mm(q_all, qi_all, m, d, bpr, r0, r1);
+            }
+        }
+    });
+}
+
+/// `out[r] = GELU(lin[r]) + residual[r]` + quantizacao direta para `ActQ8`.
+pub fn gelu_add_q8(
+    lin: &[f32],
+    residual: &[f32],
+    d: usize,
+    out: &mut [f32],
+    act_q8: &mut ActQ8,
+    pool: &ThreadPool,
+) {
+    let m = lin.len() / d;
+    if m == 0 {
+        return;
+    }
+    let i8mm = use_i8mm();
+    act_q8.ensure(m, d);
+    let bpr = act_q8.blocks_per_row;
+    let l_ptr = lin.as_ptr() as usize;
+    let r_ptr = residual.as_ptr() as usize;
+    let o_ptr = out.as_mut_ptr() as usize;
+    let s_ptr = act_q8.scales.as_mut_ptr() as usize;
+    let q_ptr = act_q8.quants.as_mut_ptr() as usize;
+    let qi_ptr = act_q8.quants_i8mm.as_mut_ptr() as usize;
+    let pairs = m.div_ceil(2);
+    let chunk = if m * d < 16_384 { pairs.max(1) } else { 4 };
+
+    pool.parallel_chunks(pairs, chunk, |p0, p1| {
+        let r0 = p0 * 2;
+        let r1 = (p1 * 2).min(m);
+        unsafe {
+            for r in r0..r1 {
+                let lr = std::slice::from_raw_parts((l_ptr as *const f32).add(r * d), d);
+                let rr = std::slice::from_raw_parts((r_ptr as *const f32).add(r * d), d);
+                let orow = std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(r * d), d);
+                gelu_add_row(lr, rr, orow);
+                let sr = std::slice::from_raw_parts_mut((s_ptr as *mut f32).add(r * bpr), bpr);
+                let qr = std::slice::from_raw_parts_mut((q_ptr as *mut i8).add(r * d), d);
+                quantize_row_q8(orow, sr, qr);
+            }
+            if i8mm {
+                let q_all = std::slice::from_raw_parts(q_ptr as *const i8, m * d);
+                let qi_all = std::slice::from_raw_parts_mut(qi_ptr as *mut i8, pairs * 2 * d);
+                pack_act_pairs_i8mm(q_all, qi_all, m, d, bpr, r0, r1);
+            }
+        }
+    });
+}
+
+/// `out[r] = LayerNorm(GELU(lin[r]) + residual[r])` + quantizacao direta para `ActQ8` (4 ops em 1 barreira).
+#[allow(clippy::too_many_arguments)]
+pub fn gelu_add_layer_norm_q8(
+    lin: &[f32],
+    residual: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+    out: &mut [f32],
+    act_q8: &mut ActQ8,
+    pool: &ThreadPool,
+) {
+    let d = gamma.len();
+    let m = lin.len() / d;
+    if m == 0 {
+        return;
+    }
+    let i8mm = use_i8mm();
+    act_q8.ensure(m, d);
+    let bpr = act_q8.blocks_per_row;
+    let l_ptr = lin.as_ptr() as usize;
+    let r_ptr = residual.as_ptr() as usize;
+    let g_ptr = gamma.as_ptr() as usize;
+    let b_ptr = beta.as_ptr() as usize;
+    let o_ptr = out.as_mut_ptr() as usize;
+    let s_ptr = act_q8.scales.as_mut_ptr() as usize;
+    let q_ptr = act_q8.quants.as_mut_ptr() as usize;
+    let qi_ptr = act_q8.quants_i8mm.as_mut_ptr() as usize;
+    let pairs = m.div_ceil(2);
+    let chunk = if m * d < 16_384 { pairs.max(1) } else { 4 };
+
+    pool.parallel_chunks(pairs, chunk, |p0, p1| {
+        let r0 = p0 * 2;
+        let r1 = (p1 * 2).min(m);
+        unsafe {
+            let gm = std::slice::from_raw_parts(g_ptr as *const f32, d);
+            let bt = std::slice::from_raw_parts(b_ptr as *const f32, d);
+            for r in r0..r1 {
+                let lr = std::slice::from_raw_parts((l_ptr as *const f32).add(r * d), d);
+                let rr = std::slice::from_raw_parts((r_ptr as *const f32).add(r * d), d);
+                let orow = std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(r * d), d);
+                gelu_add_row(lr, rr, orow);
+                layer_norm_row_inplace(orow, gm, bt, eps);
+                let sr = std::slice::from_raw_parts_mut((s_ptr as *mut f32).add(r * bpr), bpr);
+                let qr = std::slice::from_raw_parts_mut((q_ptr as *mut i8).add(r * d), d);
+                quantize_row_q8(orow, sr, qr);
+            }
+            if i8mm {
+                let q_all = std::slice::from_raw_parts(q_ptr as *const i8, m * d);
+                let qi_all = std::slice::from_raw_parts_mut(qi_ptr as *mut i8, pairs * 2 * d);
+                pack_act_pairs_i8mm(q_all, qi_all, m, d, bpr, r0, r1);
             }
         }
     });
@@ -2405,5 +3295,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn linear_q8_per_row_and_mrl_cols_match_scalar_and_f32() {
+        use crate::weights::f32_to_f16;
+        let pool = ThreadPool::new(4);
+        for (m, k, n, n_out) in [
+            (1, 640, 768, 768),
+            (1, 768, 768, 256),
+            (2, 2560, 768, 384),
+            (7, 768, 768, 512),
+            (16, 640, 256, 256),
+        ] {
+            let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.11).sin()).collect();
+            let w_q: Vec<i8> = (0..n * k)
+                .map(|i| ((i as i32 * 37 + 13) % 255 - 127) as i8)
+                .collect();
+            let w_sc: Vec<u16> = (0..n)
+                .map(|r| f32_to_f16(0.004 + (r % 19) as f32 * 0.0005))
+                .collect();
+            let b: Vec<f32> = (0..n).map(|i| (i as f32 - 30.0) * 0.01).collect();
+
+            // Referencia F32 a partir do peso desquantizado exato
+            let w_f32: Vec<f32> = (0..n)
+                .flat_map(|r| {
+                    let s = f16_to_f32(w_sc[r]);
+                    w_q[r * k..(r + 1) * k]
+                        .iter()
+                        .map(move |&q| f32::from(q) * s)
+                })
+                .collect();
+            let mut ref_full = vec![0.0; m * n];
+            linear(&x, &w_f32, Some(&b), k, n, &mut ref_full, &pool);
+
+            let mut aq = ActQ8::default();
+            quantize_activations_q8(&x, k, &mut aq, &pool);
+
+            for layout in [Q8Layout::RowMajor, Q8Layout::Packed4, Q8Layout::Packed4I8mm] {
+                let wq8 = Q8Matrix::from_per_row_i8_with_layout(&w_q, &w_sc, n, k, layout);
+                let mut got = vec![-999.0f32; m * n];
+                linear_q8_cols(&aq, &wq8, Some(&b), n_out, &mut got, &pool);
+                let mut want_sc = vec![-999.0f32; m * n];
+                gemm_q8_scalar(&aq, &wq8, Some(&b), &mut want_sc, 0, n_out);
+
+                let mut dot = 0.0f32;
+                let mut n1 = 0.0f32;
+                let mut n2 = 0.0f32;
+                for r in 0..m {
+                    for j in 0..n_out {
+                        let g = got[r * n + j];
+                        let s = want_sc[r * n + j];
+                        let rf = ref_full[r * n + j];
+                        assert!(
+                            (g - s).abs() < 1e-3,
+                            "per_row {layout:?} ({m},{k},{n},n_out={n_out}) SIMD != scalar: {g} vs {s}"
+                        );
+                        dot += g * rf;
+                        n1 += g * g;
+                        n2 += rf * rf;
+                    }
+                    // Colunas fora do corte MRL nao devem ter sido tocadas
+                    for j in n_out..n {
+                        assert_eq!(got[r * n + j], -999.0);
+                    }
+                }
+                let cos = dot / (n1.sqrt() * n2.sqrt());
+                assert!(
+                    cos > 0.999_5,
+                    "per_row {layout:?} ({m},{k},{n},n_out={n_out}) cos={cos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_dan_ops_match_unfused_reference() {
+        let pool = ThreadPool::new(4);
+        let (m, d) = (9, 64);
+        let lin: Vec<f32> = (0..m * d)
+            .map(|i| ((i as f32) * 0.19).sin() * 2.0)
+            .collect();
+        let res: Vec<f32> = (0..m * d)
+            .map(|i| ((i as f32) * 0.27).cos() * 0.7)
+            .collect();
+        let gamma: Vec<f32> = (0..d).map(|i| 0.9 + 0.005 * i as f32).collect();
+        let beta: Vec<f32> = (0..d).map(|i| -0.1 + 0.003 * i as f32).collect();
+        let eps = 1e-5f32;
+
+        let ln_ref = |src: &[f32]| -> Vec<f32> {
+            let mut o = src.to_vec();
+            for row in o.chunks_exact_mut(d) {
+                let mean = row.iter().sum::<f32>() / d as f32;
+                let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+                let inv = 1.0 / (var + eps).sqrt();
+                for ((v, &g), &b) in row.iter_mut().zip(&gamma).zip(&beta) {
+                    *v = (*v - mean) * inv * g + b;
+                }
+            }
+            o
+        };
+
+        // 1) layer_norm_q8
+        let mut out = vec![0.0; m * d];
+        let mut aq = ActQ8::default();
+        layer_norm_q8(&lin, &gamma, &beta, eps, &mut out, &mut aq, &pool);
+        let want = ln_ref(&lin);
+        for (a, b) in out.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        let mut aq_ref = ActQ8::default();
+        quantize_activations_q8(&want, d, &mut aq_ref, &pool);
+        assert_eq!(aq.quants[..m * d], aq_ref.quants[..m * d]);
+
+        // 2) add_layer_norm_q8
+        add_layer_norm_q8(
+            &lin,
+            Some(&res),
+            &gamma,
+            &beta,
+            eps,
+            &mut out,
+            &mut aq,
+            &pool,
+        );
+        let added: Vec<f32> = lin.iter().zip(&res).map(|(a, b)| a + b).collect();
+        let want = ln_ref(&added);
+        for (a, b) in out.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        // 3) gelu_q8
+        gelu_q8(&lin, d, &mut out, &mut aq, &pool);
+        let want: Vec<f32> = lin.iter().map(|&v| gelu(v)).collect();
+        for (a, b) in out.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        // 4) gelu_add_q8
+        gelu_add_q8(&lin, &res, d, &mut out, &mut aq, &pool);
+        let ga: Vec<f32> = lin.iter().zip(&res).map(|(&a, &b)| gelu(a) + b).collect();
+        for (a, b) in out.iter().zip(&ga) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        // 5) gelu_add_layer_norm_q8
+        gelu_add_layer_norm_q8(&lin, &res, &gamma, &beta, eps, &mut out, &mut aq, &pool);
+        let want = ln_ref(&ga);
+        for (a, b) in out.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        quantize_activations_q8(&want, d, &mut aq_ref, &pool);
+        assert_eq!(aq.quants[..m * d], aq_ref.quants[..m * d]);
     }
 }

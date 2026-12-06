@@ -309,17 +309,96 @@ pub fn preferred_q8_layout(rows: usize) -> Q8Layout {
     Q8Layout::Packed4
 }
 
-/// Matriz quantizada em `Q8_0`: blocos de 32 pesos (`i8`) com escala FP16 (`u16`).
+/// Matriz quantizada em `Q8_0`: blocos de 32 pesos (`i8`) com escala FP16 (`u16`),
+/// ou quantizacao simetrica por linha (`row_scales: Some(Vec<f32>)`, sem escalas por bloco).
 pub struct Q8Matrix {
     pub rows: usize,
     pub cols: usize,
     pub blocks_per_row: usize,
     pub layout: Q8Layout,
     pub scales: Vec<u16>,
+    pub row_scales: Option<Vec<f32>>,
     pub quants: Vec<i8>,
 }
 
 impl Q8Matrix {
+    /// Empacota pesos `i8` ja quantizados por linha com escala FP16 no layout otimo da CPU.
+    pub fn from_per_row_i8_packed(
+        src_q: &[i8],
+        row_scales_f16: &[u16],
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        Self::from_per_row_i8_with_layout(
+            src_q,
+            row_scales_f16,
+            rows,
+            cols,
+            preferred_q8_layout(rows),
+        )
+    }
+
+    pub fn from_per_row_i8_with_layout(
+        src_q: &[i8],
+        row_scales_f16: &[u16],
+        rows: usize,
+        cols: usize,
+        layout: Q8Layout,
+    ) -> Self {
+        assert_eq!(src_q.len(), rows * cols);
+        assert_eq!(row_scales_f16.len(), rows);
+        assert!(
+            cols.is_multiple_of(Q8_BLOCK),
+            "Q8_0 exige cols multiplo de {Q8_BLOCK} (recebido {cols})"
+        );
+        let layout = if !rows.is_multiple_of(4) {
+            Q8Layout::RowMajor
+        } else {
+            layout
+        };
+        let bpr = cols / Q8_BLOCK;
+        let row_scales: Vec<f32> = row_scales_f16.iter().map(|&h| f16_to_f32(h)).collect();
+
+        let quants = match layout {
+            Q8Layout::RowMajor => src_q.to_vec(),
+            Q8Layout::Packed4 | Q8Layout::Packed4I8mm => {
+                let mut packed = Vec::with_capacity(src_q.len());
+                for p in 0..(rows / 4) {
+                    let r0 = p * 4;
+                    for b in 0..bpr {
+                        if layout == Q8Layout::Packed4 {
+                            for ri in 0..4 {
+                                let off = (r0 + ri) * cols + b * Q8_BLOCK;
+                                packed.extend_from_slice(&src_q[off..off + Q8_BLOCK]);
+                            }
+                        } else {
+                            for s in 0..4 {
+                                let k0 = b * Q8_BLOCK + s * 8;
+                                for pair in [0usize, 2] {
+                                    let a = (r0 + pair) * cols + k0;
+                                    let c = (r0 + pair + 1) * cols + k0;
+                                    packed.extend_from_slice(&src_q[a..a + 8]);
+                                    packed.extend_from_slice(&src_q[c..c + 8]);
+                                }
+                            }
+                        }
+                    }
+                }
+                packed
+            }
+        };
+
+        Self {
+            rows,
+            cols,
+            blocks_per_row: bpr,
+            layout,
+            scales: Vec::new(),
+            row_scales: Some(row_scales),
+            quants,
+        }
+    }
+
     /// Quantiza em layout `RowMajor` (ideal para lookup de embeddings e matrizes genericas).
     pub fn from_f32(src: &[f32], rows: usize, cols: usize) -> Self {
         Self::from_f32_with_layout(src, rows, cols, Q8Layout::RowMajor)
@@ -365,6 +444,7 @@ impl Q8Matrix {
                 blocks_per_row: bpr,
                 layout,
                 scales: rm_scales,
+                row_scales: None,
                 quants: rm_quants,
             },
             Q8Layout::Packed4 | Q8Layout::Packed4I8mm => {
@@ -401,6 +481,7 @@ impl Q8Matrix {
                     blocks_per_row: bpr,
                     layout,
                     scales,
+                    row_scales: None,
                     quants,
                 }
             }
@@ -409,12 +490,13 @@ impl Q8Matrix {
 
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) {
         debug_assert_eq!(out.len(), self.cols);
+        let row_d = self.row_scales.as_ref().map(|rs| rs[row]);
         match self.layout {
             Q8Layout::RowMajor => {
                 let sb = row * self.blocks_per_row;
                 let qb = row * self.cols;
                 for b in 0..self.blocks_per_row {
-                    let d = f16_to_f32(self.scales[sb + b]);
+                    let d = row_d.unwrap_or_else(|| f16_to_f32(self.scales[sb + b]));
                     let src = &self.quants[qb + b * Q8_BLOCK..qb + (b + 1) * Q8_BLOCK];
                     let dst = &mut out[b * Q8_BLOCK..(b + 1) * Q8_BLOCK];
                     for (o, &q) in dst.iter_mut().zip(src) {
@@ -427,7 +509,7 @@ impl Q8Matrix {
                 let panel_s = p * self.blocks_per_row * 4;
                 let panel_q = p * self.cols * 4;
                 for b in 0..self.blocks_per_row {
-                    let d = f16_to_f32(self.scales[panel_s + b * 4 + ri]);
+                    let d = row_d.unwrap_or_else(|| f16_to_f32(self.scales[panel_s + b * 4 + ri]));
                     let off = panel_q + b * 128 + ri * 32;
                     for i in 0..Q8_BLOCK {
                         out[b * Q8_BLOCK + i] = f32::from(self.quants[off + i]) * d;
@@ -440,7 +522,7 @@ impl Q8Matrix {
                 let panel_q = p * self.cols * 4;
                 let pair_off = (ri / 2) * 16 + (ri % 2) * 8;
                 for b in 0..self.blocks_per_row {
-                    let d = f16_to_f32(self.scales[panel_s + b * 4 + ri]);
+                    let d = row_d.unwrap_or_else(|| f16_to_f32(self.scales[panel_s + b * 4 + ri]));
                     for s in 0..4 {
                         let off = panel_q + b * 128 + s * 32 + pair_off;
                         for i in 0..8 {
@@ -453,7 +535,9 @@ impl Q8Matrix {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.scales.len() * 2 + self.quants.len()
+        self.scales.len() * 2
+            + self.row_scales.as_ref().map_or(0, |v| v.len() * 4)
+            + self.quants.len()
     }
 }
 
@@ -844,6 +928,34 @@ mod tests {
             for c in 0..cols {
                 assert!((o_rm[c] - src[r * cols + c]).abs() < 2.5e-3);
             }
+        }
+    }
+
+    #[test]
+    fn per_row_i8_all_layouts_match_bit_identically() {
+        let (rows, cols) = (16, 96);
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i as i32 * 29 + 11) % 255 - 127) as i8)
+            .collect();
+        let sc: Vec<u16> = (0..rows)
+            .map(|r| f32_to_f16(0.003 + r as f32 * 0.0007))
+            .collect();
+        let rm = Q8Matrix::from_per_row_i8_with_layout(&q, &sc, rows, cols, Q8Layout::RowMajor);
+        let p4 = Q8Matrix::from_per_row_i8_with_layout(&q, &sc, rows, cols, Q8Layout::Packed4);
+        let i8 = Q8Matrix::from_per_row_i8_with_layout(&q, &sc, rows, cols, Q8Layout::Packed4I8mm);
+
+        assert!(rm.scales.is_empty() && rm.row_scales.is_some());
+        assert_eq!(rm.byte_len(), rows * cols + rows * 4);
+        assert_eq!(p4.byte_len(), rm.byte_len());
+        assert_eq!(i8.byte_len(), rm.byte_len());
+
+        let (mut o_rm, mut o_p4, mut o_i8) = (vec![0f32; cols], vec![0f32; cols], vec![0f32; cols]);
+        for r in 0..rows {
+            rm.dequantize_row(r, &mut o_rm);
+            p4.dequantize_row(r, &mut o_p4);
+            i8.dequantize_row(r, &mut o_i8);
+            assert_eq!(o_rm, o_p4, "Packed4 divergiu na linha {r}");
+            assert_eq!(o_rm, o_i8, "Packed4I8mm divergiu na linha {r}");
         }
     }
 }
