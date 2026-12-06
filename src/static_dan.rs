@@ -75,7 +75,6 @@ impl LinearQ8 {
 struct DanWorkspace {
     buf_emb: Vec<f32>,
     buf_hid: Vec<f32>,
-    buf_hid2: Vec<f32>,
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
     buf_res: Vec<f32>,
@@ -92,9 +91,6 @@ impl DanWorkspace {
         }
         if self.buf_hid.len() < need_hid {
             self.buf_hid.resize(need_hid, 0.0);
-        }
-        if self.buf_hid2.len() < m * d_hid {
-            self.buf_hid2.resize(m * d_hid, 0.0);
         }
         if self.buf_a.len() < need_out {
             self.buf_a.resize(need_out, 0.0);
@@ -459,13 +455,7 @@ impl StaticDanModel {
             &mut ws.buf_hid[..n_hid],
             &self.pool,
         );
-        ops::gelu_q8(
-            &ws.buf_hid[..n_hid],
-            d_hid,
-            &mut ws.buf_hid2[..n_hid],
-            &mut ws.act_q8,
-            &self.pool,
-        );
+        ops::gelu_to_q8(&ws.buf_hid[..n_hid], d_hid, &mut ws.act_q8, &self.pool);
         ops::linear_q8(
             &ws.act_q8,
             &self.d_dn.w,

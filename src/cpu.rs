@@ -1,7 +1,7 @@
 //! Deteccao de hardware CPU (arquitetura, threads e recursos SIMD) e pool persistente de threads
 //! com escalonamento dinamico (work-stealing por `AtomicUsize` para CPUs hibridas P+E cores).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -49,24 +49,27 @@ impl CpuInfo {
     }
 }
 
-/// Estado compartilhado entre a thread chamadora e os workers persistentes.
-struct Job {
-    gen: u64,
-    active: usize,
-    func: usize,
-    call: fn(usize, usize, usize),
-    shutdown: bool,
-}
+const WORKER_SPINS: u32 = 1024;
+const MAIN_SPINS: u32 = 2048;
 
+/// Estado compartilhado lock-free no caminho quente (spin-then-park) entre a thread chamadora
+/// e os workers persistentes. Em trabalho ocioso estaciona em `Condvar` (0% CPU).
 struct Shared {
-    job: Mutex<Job>,
-    wake: Condvar,
+    active: AtomicUsize,
+    func: AtomicUsize,
+    call: AtomicPtr<()>,
+    shutdown: AtomicBool,
+    gen: AtomicU64,
     done: AtomicUsize,
+    sleeping: AtomicUsize,
+    park_lock: Mutex<()>,
+    wake: Condvar,
+    main_waiting: AtomicBool,
     done_lock: Mutex<()>,
     done_cv: Condvar,
 }
 
-/// Pool persistente de threads (zero deps, zero spawn por chamada).
+/// Pool persistente de threads (zero deps, zero spawn por chamada, spin-then-park entre camadas).
 /// A thread chamadora executa o indice `0`; `num_threads - 1` workers executam `1..num_threads`.
 pub struct ThreadPool {
     num_threads: usize,
@@ -81,25 +84,27 @@ impl ThreadPool {
     pub fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(Shared {
-            job: Mutex::new(Job {
-                gen: 0,
-                active: 0,
-                func: 0,
-                call: noop,
-                shutdown: false,
-            }),
-            wake: Condvar::new(),
+            active: AtomicUsize::new(0),
+            func: AtomicUsize::new(0),
+            call: AtomicPtr::new(noop as *mut ()),
+            shutdown: AtomicBool::new(false),
+            gen: AtomicU64::new(0),
             done: AtomicUsize::new(0),
+            sleeping: AtomicUsize::new(0),
+            park_lock: Mutex::new(()),
+            wake: Condvar::new(),
+            main_waiting: AtomicBool::new(false),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(num_threads - 1);
+        let total_workers = num_threads - 1;
         for tid in 1..num_threads {
             let sh = Arc::clone(&shared);
             handles.push(
                 std::thread::Builder::new()
                     .name(format!("atlantico-w{tid}"))
-                    .spawn(move || worker_loop(tid, &sh))
+                    .spawn(move || worker_loop(tid, total_workers, &sh))
                     .expect("falha ao criar worker do ThreadPool"),
             );
         }
@@ -116,7 +121,7 @@ impl ThreadPool {
     }
 
     /// Executa `f(tid, active)` em `active = max_workers.clamp(1, self.num_threads)` threads.
-    /// Nao faz alocacao de heap nem cria threads.
+    /// Nao faz alocacao de heap nem cria threads; no caminho quente evita mutex/syscall.
     pub fn parallel<F>(&self, max_workers: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
@@ -133,14 +138,20 @@ impl ThreadPool {
         }
 
         let _guard = self.dispatch_lock.lock().unwrap();
-        let workers = active - 1;
-        self.shared.done.store(0, Ordering::Release);
-        {
-            let mut j = self.shared.job.lock().unwrap();
-            j.active = active;
-            j.func = (&f as *const F) as usize;
-            j.call = trampoline::<F>;
-            j.gen = j.gen.wrapping_add(1);
+        let workers = self.num_threads - 1;
+        self.shared.done.store(0, Ordering::Relaxed);
+        self.shared.active.store(active, Ordering::Relaxed);
+        self.shared
+            .func
+            .store((&f as *const F) as usize, Ordering::Relaxed);
+        self.shared
+            .call
+            .store(trampoline::<F> as *mut (), Ordering::Relaxed);
+        let next_gen = self.shared.gen.load(Ordering::Relaxed).wrapping_add(1);
+        // SeqCst sincroniza com `sleeping.fetch_add(1, SeqCst)` para impedir lost wakeup.
+        self.shared.gen.store(next_gen, Ordering::SeqCst);
+        if self.shared.sleeping.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.park_lock.lock().unwrap();
             self.shared.wake.notify_all();
         }
 
@@ -148,14 +159,16 @@ impl ThreadPool {
 
         let mut spins = 0u32;
         while self.shared.done.load(Ordering::Acquire) < workers {
-            if spins < 512 {
+            if spins < MAIN_SPINS {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
+                self.shared.main_waiting.store(true, Ordering::SeqCst);
                 let g = self.shared.done_lock.lock().unwrap();
-                if self.shared.done.load(Ordering::Acquire) < workers {
+                if self.shared.done.load(Ordering::SeqCst) < workers {
                     drop(self.shared.done_cv.wait(g).unwrap());
                 }
+                self.shared.main_waiting.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -186,38 +199,69 @@ impl ThreadPool {
     }
 }
 
-fn worker_loop(tid: usize, sh: &Shared) {
+fn worker_loop(tid: usize, total_workers: usize, sh: &Shared) {
     let mut last_gen = 0u64;
     loop {
-        let (active, func, call) = {
-            let mut j = sh.job.lock().unwrap();
-            while j.gen == last_gen && !j.shutdown {
-                j = sh.wake.wait(j).unwrap();
+        let mut spins = 0u32;
+        let gen = loop {
+            let g = sh.gen.load(Ordering::Acquire);
+            if g != last_gen {
+                break g;
             }
-            if j.shutdown {
+            if sh.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            last_gen = j.gen;
-            (j.active, j.func, j.call)
+            if spins < WORKER_SPINS {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                sh.sleeping.fetch_add(1, Ordering::SeqCst);
+                let mut guard = sh.park_lock.lock().unwrap();
+                let found = loop {
+                    let g2 = sh.gen.load(Ordering::Acquire);
+                    if g2 != last_gen {
+                        break Some(g2);
+                    }
+                    if sh.shutdown.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    guard = sh.wake.wait(guard).unwrap();
+                };
+                drop(guard);
+                sh.sleeping.fetch_sub(1, Ordering::Relaxed);
+                match found {
+                    Some(g2) => break g2,
+                    None => return,
+                }
+            }
         };
+        last_gen = gen;
+
+        let active = sh.active.load(Ordering::Relaxed);
         if tid < active {
+            let func = sh.func.load(Ordering::Relaxed);
+            let call_ptr = sh.call.load(Ordering::Relaxed);
+            // SAFETY: `call_ptr` foi gravado com `trampoline::<F> as *mut ()` antes do `gen.store`.
+            let call: fn(usize, usize, usize) = unsafe { std::mem::transmute(call_ptr) };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 call(func, tid, active);
             }));
-            let prev = sh.done.fetch_add(1, Ordering::AcqRel);
-            if prev + 1 == active - 1 {
-                let _g = sh.done_lock.lock().unwrap();
-                sh.done_cv.notify_one();
-            }
+        }
+        // Todos os workers (mesmo `tid >= active`) sinalizam conclusao para garantir que
+        // nenhum worker leia `active`/`func`/`call` da geracao anterior na proxima chamada.
+        let prev = sh.done.fetch_add(1, Ordering::SeqCst);
+        if prev + 1 == total_workers && sh.main_waiting.load(Ordering::SeqCst) {
+            let _g = sh.done_lock.lock().unwrap();
+            sh.done_cv.notify_one();
         }
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut j = self.shared.job.lock().unwrap();
-            j.shutdown = true;
+            let _g = self.shared.park_lock.lock().unwrap();
             self.shared.wake.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -274,5 +318,24 @@ mod tests {
             hit.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(hit.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn thread_pool_spin_and_park_transitions_are_race_free() {
+        let pool = ThreadPool::new(4);
+        for round in 0..200 {
+            let max_w = if round % 3 == 0 { 2 } else { 4 };
+            let sum = AtomicUsize::new(0);
+            pool.parallel(max_w, |tid, nt| {
+                assert_eq!(nt, max_w);
+                sum.fetch_add(tid + 1, Ordering::Relaxed);
+            });
+            let want = max_w * (max_w + 1) / 2;
+            assert_eq!(sum.load(Ordering::Relaxed), want, "round={round}");
+            // Forca transicao spin -> park -> wake periodicamente
+            if round % 50 == 49 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 }
