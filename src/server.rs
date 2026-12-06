@@ -6,11 +6,12 @@
 //! - `POST /v1/embeddings`  compativel com OpenAI (`input`, `dimensions: 512|256|128`, `encoding_format: float|base64`)
 //! - `POST /v1/rerank`      cross-encoder (`query`, `documents`, `top_n`, `return_documents`)
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::capi::ABI_VERSION;
@@ -27,6 +28,9 @@ use crate::VERSION;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_KEEPALIVE_REQS: usize = 1024;
+const MAX_QUEUED_CONNS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -687,7 +691,9 @@ fn embeddings_response(
         let _ = write!(out, r#"{{"object":"embedding","index":{i},"embedding":"#);
         if as_base64 {
             out.push('"');
-            out.push_str(&base64_encode_f32_le(chunk));
+            if let Err(e) = base64_encode_f32_le_into(chunk, &mut out) {
+                return HttpResponse::internal_error(&e);
+            }
             out.push('"');
         } else if let Err(e) = write_f32_array(&mut out, chunk) {
             return HttpResponse::internal_error(&e);
@@ -739,32 +745,60 @@ fn write_f32_array(out: &mut String, vals: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// Codifica slice `f32` em little-endian base64 padrao (RFC 4648), escrevendo direto em `out`.
+fn base64_encode_f32_le_into(vals: &[f32], out: &mut String) -> Result<(), String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encode_bytes = |bytes: &[u8], dst: &mut String| {
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            dst.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            dst.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                dst.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                dst.push('=');
+            }
+            if chunk.len() > 2 {
+                dst.push(TABLE[(n & 0x3f) as usize] as char);
+            } else {
+                dst.push('=');
+            }
+        }
+    };
+
+    out.reserve((vals.len() * 4).div_ceil(3) * 4);
+    let mut chunks = vals.chunks_exact(3);
+    for tri in chunks.by_ref() {
+        if !tri[0].is_finite() || !tri[1].is_finite() || !tri[2].is_finite() {
+            return Err("valor nao finito gerado pelo modelo".to_string());
+        }
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&tri[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&tri[1].to_le_bytes());
+        buf[8..12].copy_from_slice(&tri[2].to_le_bytes());
+        encode_bytes(&buf, out);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut buf = [0u8; 8];
+        for (i, &x) in rem.iter().enumerate() {
+            if !x.is_finite() {
+                return Err("valor nao finito gerado pelo modelo".to_string());
+            }
+            buf[i * 4..(i + 1) * 4].copy_from_slice(&x.to_le_bytes());
+        }
+        encode_bytes(&buf[..rem.len() * 4], out);
+    }
+    Ok(())
+}
+
 /// Codifica slice `f32` em little-endian base64 padrao (RFC 4648), compativel com `openai` SDK.
 pub fn base64_encode_f32_le(vals: &[f32]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &x in vals {
-        bytes.extend_from_slice(&x.to_le_bytes());
-    }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
+    let mut out = String::with_capacity((vals.len() * 4).div_ceil(3) * 4);
+    let _ = base64_encode_f32_le_into(vals, &mut out);
     out
 }
 
@@ -814,23 +848,30 @@ impl HttpResponse {
     }
 
     pub fn write_to(&self, stream: &mut impl Write) -> std::io::Result<()> {
-        let head = if self.body.is_empty() {
-            format!(
-                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        self.write_to_conn(stream, false)
+    }
+
+    pub fn write_to_conn(&self, stream: &mut impl Write, keep_alive: bool) -> std::io::Result<()> {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        if self.body.is_empty() {
+            let head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n",
                 self.status, self.reason
-            )
-        } else {
-            format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                self.status,
-                self.reason,
-                self.body.len()
-            )
-        };
-        stream.write_all(head.as_bytes())?;
-        if !self.body.is_empty() {
-            stream.write_all(self.body.as_bytes())?;
+            );
+            stream.write_all(head.as_bytes())?;
+            return stream.flush();
         }
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+            self.status,
+            self.reason,
+            self.body.len()
+        );
+        // Envia cabecalho e corpo em um unico write para evitar 2 pacotes TCP com TCP_NODELAY.
+        let mut frame = Vec::with_capacity(head.len() + self.body.len());
+        frame.extend_from_slice(head.as_bytes());
+        frame.extend_from_slice(self.body.as_bytes());
+        stream.write_all(&frame)?;
         stream.flush()
     }
 }
@@ -839,18 +880,24 @@ struct ParsedRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    keep_alive: bool,
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn decode_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, HttpResponse> {
+/// Decodifica o prefixo de um corpo `Transfer-Encoding: chunked`.
+/// Retorna `Ok(None)` quando ainda faltam bytes; `Ok(Some((body, bytes_consumidos)))` quando completo.
+fn decode_chunked_prefix(
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, usize)>, HttpResponse> {
     let mut out = Vec::new();
     let mut i = 0;
     loop {
         let Some(rel_crlf) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(HttpResponse::bad_request("chunk HTTP incompleto"));
+            return Ok(None);
         };
         let size_line = std::str::from_utf8(&raw[i..i + rel_crlf])
             .map_err(|_| HttpResponse::bad_request("tamanho de chunk invalido"))?;
@@ -859,7 +906,13 @@ fn decode_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, HttpResponse>
             .map_err(|_| HttpResponse::bad_request("tamanho de chunk invalido"))?;
         i += rel_crlf + 2;
         if size == 0 {
-            return Ok(out);
+            if raw[i..].starts_with(b"\r\n") {
+                return Ok(Some((out, i + 2)));
+            }
+            if let Some(end_tr) = find_header_end(&raw[i..]) {
+                return Ok(Some((out, i + end_tr + 4)));
+            }
+            return Ok(None);
         }
         if out.len().saturating_add(size) > max_bytes {
             return Err(HttpResponse::error(
@@ -870,7 +923,10 @@ fn decode_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, HttpResponse>
             ));
         }
         if i + size + 2 > raw.len() {
-            return Err(HttpResponse::bad_request("chunk HTTP truncado"));
+            return Ok(None);
+        }
+        if &raw[i + size..i + size + 2] != b"\r\n" {
+            return Err(HttpResponse::bad_request("delimitador de chunk invalido"));
         }
         out.extend_from_slice(&raw[i..i + size]);
         i += size + 2;
@@ -879,16 +935,16 @@ fn decode_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, HttpResponse>
 
 fn read_http_request(
     stream: &mut (impl Read + Write),
+    pending: &mut Vec<u8>,
     max_body_bytes: usize,
 ) -> Result<Option<ParsedRequest>, HttpResponse> {
-    let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
     let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(pending) {
             break pos;
         }
-        if buf.len() >= MAX_HEADER_BYTES {
+        if pending.len() >= MAX_HEADER_BYTES {
             return Err(HttpResponse::error(
                 431,
                 "Request Header Fields Too Large",
@@ -896,19 +952,31 @@ fn read_http_request(
                 "cabecalhos HTTP excedem limite",
             ));
         }
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|_| HttpResponse::bad_request("erro ao ler requisicao"))?;
-        if n == 0 {
-            if buf.is_empty() {
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::bad_request("requisicao HTTP incompleta"));
+            }
+            Ok(n) => pending.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if pending.is_empty()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+            {
                 return Ok(None);
             }
-            return Err(HttpResponse::bad_request("requisicao HTTP incompleta"));
+            Err(_) => return Err(HttpResponse::bad_request("erro ao ler requisicao")),
         }
-        buf.extend_from_slice(&tmp[..n]);
     };
 
-    let head_str = std::str::from_utf8(&buf[..header_end])
+    let head_str = std::str::from_utf8(&pending[..header_end])
         .map_err(|_| HttpResponse::bad_request("cabecalho HTTP nao e UTF-8 valido"))?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines
@@ -922,8 +990,10 @@ fn read_http_request(
     let target = parts
         .next()
         .ok_or_else(|| HttpResponse::bad_request("caminho HTTP ausente"))?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
     let path = target.split('?').next().unwrap_or(target).to_string();
 
+    let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
     let mut content_length: Option<usize> = None;
     let mut expect_continue = false;
     let mut is_chunked = false;
@@ -935,11 +1005,25 @@ fn read_http_request(
                 let parsed = v
                     .parse::<usize>()
                     .map_err(|_| HttpResponse::bad_request("Content-Length invalido"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(HttpResponse::bad_request("Content-Length conflitante"));
+                    }
+                }
                 content_length = Some(parsed);
             } else if key == "expect" && v.eq_ignore_ascii_case("100-continue") {
                 expect_continue = true;
             } else if key == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
+            } else if key == "connection" {
+                for tok in v.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        keep_alive = false;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        keep_alive = true;
+                    }
+                }
             }
         }
     }
@@ -955,15 +1039,20 @@ fn read_http_request(
         }
     }
 
+    pending.drain(..header_end + 4);
+
     if expect_continue {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
     }
 
-    let mut body = buf[header_end + 4..].to_vec();
-    if is_chunked {
-        while !body.ends_with(b"\r\n0\r\n\r\n") && body != b"0\r\n\r\n" {
-            if body.len() > max_body_bytes + 4096 {
+    let body = if is_chunked {
+        loop {
+            if let Some((decoded, consumed)) = decode_chunked_prefix(pending, max_body_bytes)? {
+                pending.drain(..consumed);
+                break decoded;
+            }
+            if pending.len() > max_body_bytes + 4096 {
                 return Err(HttpResponse::error(
                     413,
                     "Payload Too Large",
@@ -975,46 +1064,71 @@ fn read_http_request(
                 .read(&mut tmp)
                 .map_err(|_| HttpResponse::bad_request("erro ao ler corpo chunked"))?;
             if n == 0 {
-                break;
+                return Err(HttpResponse::bad_request("chunk HTTP incompleto"));
             }
-            body.extend_from_slice(&tmp[..n]);
+            pending.extend_from_slice(&tmp[..n]);
         }
-        body = decode_chunked(&body, max_body_bytes)?;
     } else if let Some(len) = content_length {
-        if body.len() < len {
-            let mut rest = vec![0u8; len - body.len()];
+        if pending.len() < len {
+            let need = len - pending.len();
+            let old = pending.len();
+            pending.resize(len, 0);
             stream
-                .read_exact(&mut rest)
+                .read_exact(&mut pending[old..old + need])
                 .map_err(|_| HttpResponse::bad_request("corpo HTTP truncado"))?;
-            body.extend_from_slice(&rest);
         }
-        body.truncate(len);
-    }
+        let body = pending[..len].to_vec();
+        pending.drain(..len);
+        body
+    } else {
+        Vec::new()
+    };
 
-    Ok(Some(ParsedRequest { method, path, body }))
+    Ok(Some(ParsedRequest {
+        method,
+        path,
+        body,
+        keep_alive,
+    }))
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
+    let mut pending = Vec::with_capacity(4096);
 
-    let t0 = Instant::now();
-    match read_http_request(&mut stream, state.max_body_bytes) {
-        Ok(Some(req)) => {
-            let resp = state.dispatch(&req.method, &req.path, &req.body);
-            let _ = resp.write_to(&mut stream);
-            eprintln!(
-                "[http] {} {} -> {} ({:.1} ms)",
-                req.method,
-                req.path,
-                resp.status,
-                t0.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        Ok(None) => {}
-        Err(resp) => {
-            let _ = resp.write_to(&mut stream);
+    for req_idx in 0..MAX_KEEPALIVE_REQS {
+        let timeout = if req_idx == 0 {
+            IO_TIMEOUT
+        } else {
+            KEEPALIVE_IDLE_TIMEOUT
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+
+        let t0 = Instant::now();
+        match read_http_request(&mut stream, &mut pending, state.max_body_bytes) {
+            Ok(Some(req)) => {
+                let keep_alive = req.keep_alive && req_idx + 1 < MAX_KEEPALIVE_REQS;
+                let resp = state.dispatch(&req.method, &req.path, &req.body);
+                if resp.write_to_conn(&mut stream, keep_alive).is_err() {
+                    break;
+                }
+                eprintln!(
+                    "[http] {} {} -> {} ({:.2} ms)",
+                    req.method,
+                    req.path,
+                    resp.status,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                if !keep_alive {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(resp) => {
+                let _ = resp.write_to_conn(&mut stream, false);
+                break;
+            }
         }
     }
 }
@@ -1043,17 +1157,74 @@ pub fn serve(cfg: &ServerConfig) -> Result<(), String> {
     serve_listener(listener, state)
 }
 
+struct HttpQueue {
+    conns: Mutex<(VecDeque<TcpStream>, bool)>,
+    cv: Condvar,
+}
+
 pub fn serve_listener(listener: TcpListener, state: Arc<ServerState>) -> Result<(), String> {
+    let n_workers = (state.threads * 4).clamp(8, 64);
+    let queue = Arc::new(HttpQueue {
+        conns: Mutex::new((VecDeque::with_capacity(n_workers * 2), false)),
+        cv: Condvar::new(),
+    });
+
+    let mut handles = Vec::with_capacity(n_workers);
+    for wid in 0..n_workers {
+        let q = Arc::clone(&queue);
+        let st = Arc::clone(&state);
+        handles.push(
+            std::thread::Builder::new()
+                .name(format!("atlantico-http-{wid}"))
+                .spawn(move || loop {
+                    let stream = {
+                        let mut guard = q.conns.lock().unwrap();
+                        while guard.0.is_empty() && !guard.1 {
+                            guard = q.cv.wait(guard).unwrap();
+                        }
+                        if let Some(s) = guard.0.pop_front() {
+                            s
+                        } else {
+                            return;
+                        }
+                    };
+                    handle_connection(stream, &st);
+                })
+                .map_err(|e| format!("falha ao criar worker HTTP: {e}"))?,
+        );
+    }
+
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
-                let st = Arc::clone(&state);
-                std::thread::spawn(move || handle_connection(stream, &st));
+            Ok(mut stream) => {
+                let mut guard = queue.conns.lock().unwrap();
+                if guard.0.len() >= MAX_QUEUED_CONNS {
+                    drop(guard);
+                    let resp = HttpResponse::error(
+                        503,
+                        "Service Unavailable",
+                        "server_overloaded",
+                        "fila de conexoes HTTP cheia",
+                    );
+                    let _ = resp.write_to_conn(&mut stream, false);
+                    continue;
+                }
+                guard.0.push_back(stream);
+                queue.cv.notify_one();
             }
             Err(e) => {
                 eprintln!("[http] erro accept: {e}");
             }
         }
+    }
+
+    {
+        let mut guard = queue.conns.lock().unwrap();
+        guard.1 = true;
+        queue.cv.notify_all();
+    }
+    for h in handles {
+        let _ = h.join();
     }
     Ok(())
 }
@@ -1115,6 +1286,16 @@ mod tests {
         assert_eq!(base64_encode_f32_le(&[1.0f32]), "AACAPw==");
         // [1.0f32, -2.5f32] LE = [00 00 80 3f 00 00 20 c0] -> "AACAPwAAIMA="
         assert_eq!(base64_encode_f32_le(&[1.0f32, -2.5f32]), "AACAPwAAIMA=");
+        // 3 floats (bloco exato de 12 bytes -> 16 chars sem padding)
+        assert_eq!(
+            base64_encode_f32_le(&[1.0f32, -2.5f32, 0.0f32]),
+            "AACAPwAAIMAAAAAA"
+        );
+        // 4 floats (bloco de 3 + cauda de 1)
+        assert_eq!(
+            base64_encode_f32_le(&[1.0f32, -2.5f32, 0.0f32, 1.0f32]),
+            "AACAPwAAIMAAAAAAAACAPw=="
+        );
     }
 
     #[test]
@@ -1128,10 +1309,15 @@ mod tests {
             "{\"input\":\"teste\"}"
         );
         let mut s = FakeStream::new(raw.as_bytes());
-        let req = read_http_request(&mut s, 1024).unwrap().unwrap();
+        let mut pending = Vec::new();
+        let req = read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/v1/embeddings");
         assert_eq!(req.body, br#"{"input":"teste"}"#);
+        assert!(req.keep_alive);
+        assert!(pending.is_empty());
         assert_eq!(s.written, b"HTTP/1.1 100 Continue\r\n\r\n");
     }
 
@@ -1139,7 +1325,8 @@ mod tests {
     fn rejects_oversized_payload_with_413() {
         let raw = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: 2048\r\n\r\n";
         let mut s = FakeStream::new(raw.as_bytes());
-        let err = read_http_request(&mut s, 1024).err().unwrap();
+        let mut pending = Vec::new();
+        let err = read_http_request(&mut s, &mut pending, 1024).err().unwrap();
         assert_eq!(err.status, 413);
     }
 
@@ -1154,7 +1341,141 @@ mod tests {
             "0\r\n\r\n"
         );
         let mut s = FakeStream::new(raw.as_bytes());
-        let req = read_http_request(&mut s, 1024).unwrap().unwrap();
+        let mut pending = Vec::new();
+        let req = read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.body, br#"{"a": 1}"#);
+        assert!(req.keep_alive);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn keep_alive_reads_multiple_requests_and_respects_connection_header() {
+        let raw = concat!(
+            "POST /v1/embeddings HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Content-Length: 15\r\n",
+            "\r\n",
+            "{\"input\":\"um!\"}",
+            "POST /v1/embeddings HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "10\r\n{\"input\":\"dois\"}\r\n",
+            "0\r\n\r\n",
+            "GET /health HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        );
+        let mut s = FakeStream::new(raw.as_bytes());
+        let mut pending = Vec::new();
+
+        let r1 = read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.path, "/v1/embeddings");
+        assert_eq!(r1.body, br#"{"input":"um!"}"#);
+        assert!(r1.keep_alive);
+
+        let r2 = read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.path, "/v1/embeddings");
+        assert_eq!(r2.body, br#"{"input":"dois"}"#);
+        assert!(r2.keep_alive);
+
+        let r3 = read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r3.method, "GET");
+        assert_eq!(r3.path, "/health");
+        assert!(r3.body.is_empty());
+        assert!(!r3.keep_alive);
+
+        // EOF limpo apos ultima requisicao
+        assert!(read_http_request(&mut s, &mut pending, 1024)
+            .unwrap()
+            .is_none());
+
+        // Cabecalho Connection na escrita
+        let mut ka_out = FakeStream::new(b"");
+        HttpResponse::ok("{}".into())
+            .write_to_conn(&mut ka_out, true)
+            .unwrap();
+        assert!(std::str::from_utf8(&ka_out.written)
+            .unwrap()
+            .contains("Connection: keep-alive\r\n"));
+
+        let mut close_out = FakeStream::new(b"");
+        HttpResponse::ok("{}".into())
+            .write_to_conn(&mut close_out, false)
+            .unwrap();
+        assert!(std::str::from_utf8(&close_out.written)
+            .unwrap()
+            .contains("Connection: close\r\n"));
+    }
+
+    #[test]
+    fn http_static_dan_dispatch_routes_dimensions_and_base64() {
+        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist/sardinha-1");
+        if !model_dir.join("atlantico.json").exists() {
+            return;
+        }
+        let cfg = ServerConfig {
+            embed_model: Some(model_dir.to_string_lossy().into_owned()),
+            threads: 2,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+
+        let health = state.dispatch("GET", "/health", b"");
+        assert_eq!(health.status, 200);
+        assert!(health.body.contains(r#""mode":"static-dan""#));
+
+        let r_float = state.dispatch(
+            "POST",
+            "/v1/embeddings",
+            br#"{"input":"Qual a taxa Selic?","route":"query","dimensions":256}"#,
+        );
+        assert_eq!(r_float.status, 200);
+        let parsed_f = json::parse(&r_float.body).unwrap();
+        let arr: Vec<f32> = parsed_f.get("data").unwrap().as_array().unwrap()[0]
+            .get("embedding")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| match v {
+                Value::Num(n) => *n as f32,
+                other => panic!("esperado numero, veio {other:?}"),
+            })
+            .collect();
+        assert_eq!(arr.len(), 256);
+
+        let r_b64 = state.dispatch(
+            "POST",
+            "/v1/embeddings",
+            br#"{"input":"Qual a taxa Selic?","route":"query","dimensions":256,"encoding_format":"base64"}"#,
+        );
+        assert_eq!(r_b64.status, 200);
+        let parsed_b = json::parse(&r_b64.body).unwrap();
+        let b64 = parsed_b.get("data").unwrap().as_array().unwrap()[0]
+            .get("embedding")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(b64, base64_encode_f32_le(&arr));
+
+        let r_bad_route = state.dispatch(
+            "POST",
+            "/v1/embeddings",
+            br#"{"input":"teste","route":"invalida"}"#,
+        );
+        assert_eq!(r_bad_route.status, 400);
+
+        let r_rerank = state.dispatch("POST", "/v1/rerank", br#"{"query":"q","documents":["a"]}"#);
+        assert_eq!(r_rerank.status, 400);
     }
 }
