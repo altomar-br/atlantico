@@ -136,7 +136,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd all_assets
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
           TAG="${GITHUB_REF#refs/tags/}"
           gh release create "$TAG" *.tar.gz *.zip SHA256SUMS.txt \
