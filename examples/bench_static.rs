@@ -145,7 +145,44 @@ fn peak_rss_mib() -> f64 {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn peak_rss_mib() -> f64 {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmemcounters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    // SAFETY: layout de PROCESS_MEMORY_COUNTERS compativel com Win64 e handle do processo atual.
+    let rc = unsafe {
+        (*pmc.as_mut_ptr()).cb = cb;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), pmc.as_mut_ptr(), cb)
+    };
+    if rc == 0 {
+        return 0.0;
+    }
+    unsafe { pmc.assume_init().peak_working_set_size as f64 / (1024.0 * 1024.0) }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn peak_rss_mib() -> f64 {
     0.0
 }

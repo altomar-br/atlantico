@@ -1,0 +1,428 @@
+name: windows-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_pytorch_baseline:
+        description: "Rodar baseline PyTorch 4t na mesma VM Windows para comparacao 1:1"
+        required: false
+        type: boolean
+        default: true
+      hf_dataset:
+        description: "Dataset privado no HuggingFace com os checkpoints"
+        required: false
+        type: string
+        default: "rodrigocavalcanti/pqno-estatico"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ambiente e CPU Windows x86_64
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os  = Get-CimInstance Win32_OperatingSystem
+          Write-Host "================================================================================"
+          Write-Host ("OS  : {0} ({1})" -f $os.Caption, $os.Version)
+          Write-Host ("CPU : {0} | Cores={1} Logical={2}" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
+          Write-Host ("RAM : {0:N1} GiB" -f ($os.TotalVisibleMemorySize / 1MB))
+          Write-Host "================================================================================"
+
+      - name: Preparar dependencias Python
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet numpy safetensors tokenizers
+          if ("${{ inputs.run_pytorch_baseline }}" -eq "true") {
+            python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          }
+
+      - name: Baixar e auditar pesos (Pititinga-1 e Sardinha-1)
+        shell: pwsh
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET: ${{ inputs.hf_dataset }}
+        run: |
+          @'
+          import hashlib, json, os, shutil, struct, sys, urllib.request
+          from pathlib import Path
+          import numpy as np
+          from safetensors.numpy import load_file, save_file
+
+          token = os.environ.get("HF_TOKEN", "").strip()
+          if not token:
+              sys.exit("ERRO: secret HF_TOKEN ausente em Settings -> Secrets -> Actions do repositorio.")
+
+          ds = os.environ["HF_DATASET"].strip()
+          root = Path.cwd()
+          dist = root.parent / "dist"
+          pit_dir = dist / "pititinga-1"
+          sar_dir = dist / "sardinha-1"
+          pit_dir.mkdir(parents=True, exist_ok=True)
+          sar_dir.mkdir(parents=True, exist_ok=True)
+          tok_src = root / "tests/data/sururu-ptbr-32k/tokenizer.json"
+
+          def download(rel_path: str, dst: Path) -> str:
+              url = f"https://huggingface.co/datasets/{ds}/resolve/main/{rel_path}"
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              h = hashlib.sha256()
+              total = 0
+              with urllib.request.urlopen(req, timeout=120) as resp, dst.open("wb") as out:
+                  while True:
+                      chunk = resp.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      out.write(chunk)
+                      h.update(chunk)
+                      total += len(chunk)
+              digest = h.hexdigest()
+              print(f"[download] {rel_path} -> {dst} ({total/1e6:.2f} MB, sha256={digest[:16]})")
+              return digest
+
+          # 1) Sardinha-1 int8
+          sar_st = sar_dir / "model_int8.safetensors"
+          sar_sha = download("models/pqno_dan_v6_soup20/model_int8.safetensors", sar_st)
+          assert sar_sha.startswith("5eef3c2713763065"), f"SHA256 inesperado para sardinha-1: {sar_sha}"
+          shutil.copy2(tok_src, sar_dir / "tokenizer.json")
+          (sar_dir / "atlantico.json").write_text(json.dumps({
+              "format_version": 1,
+              "model_id": "altomar-br/sardinha-1",
+              "arch": "static-dan-v1",
+              "vocab_size": 32768,
+              "d_emb": 640,
+              "d_hid": 2560,
+              "d_out": 768,
+              "n_res": 4,
+              "q_layers": 3,
+              "norm_eps": 1e-5,
+              "pooling": "mean",
+              "normalize": "l2",
+              "pad_id": 1,
+              "tokenizer_id": "altomar-br/sururu-ptbr-32k",
+              "weights_format": "int8",
+              "max_seq_len": 8192,
+              "default_route": "document",
+              "routes": ["document", "query"],
+              "mrl_dims": [768, 512, 384, 256],
+          }, indent=2) + "\n", encoding="utf-8")
+
+          # 2) Pititinga-1 F32 -> derivar int8 e int4 bit-exatos
+          pit_f32_raw = pit_dir / "model_raw.safetensors"
+          download("models/pqno_32k_384_c4_soup3/model.safetensors", pit_f32_raw)
+          tensors = load_file(str(pit_f32_raw))
+          key = "embeddings" if "embeddings" in tensors else next(
+              k for k, v in tensors.items() if v.ndim == 2 and v.shape == (32768, 384)
+          )
+          w = np.ascontiguousarray(tensors[key], dtype=np.float32)
+          save_file({"embeddings": w}, str(pit_dir / "model.safetensors"))
+          pit_f32_raw.unlink()
+
+          sc8 = np.max(np.abs(w), axis=1).astype(np.float32) / 127.0
+          sc8_safe = np.where(sc8 == 0.0, 1.0, sc8)
+          q8 = np.clip(np.rint(w / sc8_safe[:, None]), -127, 127).astype(np.int8)
+          save_file({"embeddings": q8, "scales": sc8}, str(pit_dir / "model_int8.safetensors"))
+
+          sc4 = np.max(np.abs(w), axis=1).astype(np.float32) / 7.0
+          sc4_safe = np.where(sc4 == 0.0, 1.0, sc4)
+          q4 = np.clip(np.rint(w / sc4_safe[:, None]), -7, 7).astype(np.int8)
+          packed4 = (q4[:, 0::2] & 0x0F).astype(np.uint8) | (((q4[:, 1::2] & 0x0F) << 4).astype(np.uint8))
+          save_file({"embeddings": packed4, "scales": sc4}, str(pit_dir / "model_int4.safetensors"))
+
+          shutil.copy2(tok_src, pit_dir / "tokenizer.json")
+          pit_cfg = {
+              "format_version": 1,
+              "model_id": "altomar-br/pititinga-1",
+              "arch": "static-embedding-v1",
+              "vocab_size": 32768,
+              "dim": 384,
+              "pooling": "mean",
+              "normalize": "l2",
+              "pad_id": 1,
+              "tokenizer_id": "altomar-br/sururu-ptbr-32k",
+              "weights_format": "int8",
+              "max_seq_len": 8192,
+          }
+          (pit_dir / "atlantico.json").write_text(json.dumps(pit_cfg, indent=2) + "\n", encoding="utf-8")
+
+          # Pasta int4 separada para bench_static limpo
+          pit4_dir = dist / "pititinga-1-int4"
+          pit4_dir.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(pit_dir / "model_int4.safetensors", pit4_dir / "model_int4.safetensors")
+          shutil.copy2(tok_src, pit4_dir / "tokenizer.json")
+          pit_cfg_i4 = dict(pit_cfg, weights_format="int4")
+          (pit4_dir / "atlantico.json").write_text(json.dumps(pit_cfg_i4, indent=2) + "\n", encoding="utf-8")
+
+          print("[ok] dist/pititinga-1, dist/pititinga-1-int4 e dist/sardinha-1 prontos.")
+          '@ | python -
+
+      - name: Build release (bin, dll e bench_static)
+        shell: pwsh
+        run: |
+          cargo build --release --bin atlantico --lib --example bench_static
+          .\target\release\atlantico.exe info
+          .\target\release\atlantico.exe info --model ..\dist\pititinga-1
+          .\target\release\atlantico.exe info --model ..\dist\sardinha-1
+
+      - name: Testes unitarios e paridade com pesos reais (Windows x86_64 AVX2)
+        shell: pwsh
+        run: |
+          cargo test --release --lib
+          cargo test --release --test static_tokenizer --test static_parity --test static_dan_parity -- --nocapture
+
+      - name: C ABI (MSVC release) e Python ctypes (atlantico.dll) com pesos reais
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /std:c11 /utf-8 /W4 /WX /I include tests\capi_c_smoke.c /Fo:target\release\capi_c_smoke.obj /Fe:target\release\capi_c_smoke.exe /link target\release\atlantico.dll.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\capi_c_smoke.exe
+          .\target\release\capi_c_smoke.exe ..\dist\pititinga-1
+          .\target\release\capi_c_smoke.exe ..\dist\sardinha-1
+          python -m unittest -v python/test_static.py
+
+      - name: Benchmark visual Atlantico (Pititinga-1 int8/int4 e Sardinha-1 int8)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target\win_bench | Out-Null
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1 --profile all --threads 1 --json-out target\win_bench\pititinga_int8_1t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1 --profile b --threads 4 --json-out target\win_bench\pititinga_int8_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1-int4 --profile all --threads 1 --json-out target\win_bench\pititinga_int4_1t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1-int4 --profile b --threads 4 --json-out target\win_bench\pititinga_int4_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads 1 --json-out target\win_bench\sardinha_int8_1t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads 4 --json-out target\win_bench\sardinha_int8_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --threads 4 --json-out target\win_bench\sardinha_query768_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --dim 256 --threads 4 --json-out target\win_bench\sardinha_query256_4t.json
+
+      - name: Validacao HTTP/1.1 Keep-Alive (float vs base64 no Windows)
+        shell: pwsh
+        run: |
+          @'
+          import base64, http.client, json, struct, subprocess, time
+
+          proc = subprocess.Popen(
+              [r".\target\release\atlantico.exe", "serve", "--host", "127.0.0.1", "--port", "18765",
+               "--embed-model", r"..\dist\sardinha-1", "--threads", "4"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          )
+          try:
+              conn = None
+              for _ in range(100):
+                  try:
+                      conn = http.client.HTTPConnection("127.0.0.1", 18765, timeout=5)
+                      conn.request("GET", "/health")
+                      r = conn.getresponse()
+                      body = r.read()
+                      if r.status == 200:
+                          print("HEALTH:", r.getheader("Connection"), json.loads(body)["models"]["embed"]["mode"])
+                          break
+                  except OSError:
+                      time.sleep(0.05)
+
+              texts = ["O Tribunal Regional Federal decidiu manter a regra de correção monetária em 2026. " * 3] * 64
+              vecs = {}
+              for fmt in ("float", "base64"):
+                  payload = json.dumps({"input": texts, "route": "document", "encoding_format": fmt}).encode()
+                  headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+                  for _ in range(3):
+                      conn.request("POST", "/v1/embeddings", body=payload, headers=headers)
+                      conn.getresponse().read()
+                  times = []
+                  last_raw = b""
+                  for _ in range(25):
+                      t0 = time.perf_counter()
+                      conn.request("POST", "/v1/embeddings", body=payload, headers=headers)
+                      resp = conn.getresponse()
+                      last_raw = resp.read()
+                      assert resp.status == 200 and resp.getheader("Connection") == "keep-alive"
+                      times.append((time.perf_counter() - t0) * 1e3)
+                  times.sort()
+                  p50 = times[len(times) // 2]
+                  docs_s = 64.0 / (p50 / 1e3)
+                  print(f"HTTP Windows b64 {fmt:6s}: p50={p50:.2f} ms | {docs_s:,.0f} docs/s | resp={len(last_raw)/1024:.1f} KiB")
+                  data = json.loads(last_raw)["data"][0]["embedding"]
+                  vecs[fmt] = list(struct.unpack("<768f", base64.b64decode(data))) if fmt == "base64" else data
+
+              max_diff = max(abs(a - b) for a, b in zip(vecs["float"], vecs["base64"]))
+              print(f"PARIDADE float vs base64: max_diff={max_diff:.2e}")
+              assert max_diff < 1e-6
+              conn.close()
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+          '@ | python -
+
+      - name: Baseline PyTorch 4t na mesma VM Windows + tabela comparativa
+        if: inputs.run_pytorch_baseline
+        shell: pwsh
+        run: |
+          @'
+          import ctypes, json, os, time
+          from pathlib import Path
+          import torch
+          import torch.nn.functional as F
+          from safetensors.torch import load_file
+          from tokenizers import Tokenizer
+
+          torch.set_num_threads(4)
+
+          class PMC(ctypes.Structure):
+              _fields_ = [
+                  ("cb", ctypes.c_uint32), ("pf", ctypes.c_uint32),
+                  ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                  ("a", ctypes.c_size_t), ("b", ctypes.c_size_t), ("c", ctypes.c_size_t),
+                  ("d", ctypes.c_size_t), ("e", ctypes.c_size_t), ("f", ctypes.c_size_t),
+              ]
+          def peak_rss_mib():
+              pmc = PMC()
+              pmc.cb = ctypes.sizeof(PMC)
+              h = ctypes.windll.kernel32.GetCurrentProcess()
+              ctypes.windll.kernel32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+              return pmc.PeakWorkingSetSize / (1024 * 1024)
+
+          SENTENCES = [
+              "O Tribunal Regional Federal decidiu manter a regra de correção monetária aplicável aos contratos financeiros celebrados no Brasil em 2026.",
+              "A cláusula de rescisão prevê aviso prévio de trinta dias, multa proporcional ao saldo remanescente e quitação integral das obrigações vencidas.",
+              "No terceiro trimestre, o índice de inflação medido pelo IBGE desacelerou em serviços, alimentação fora do domicílio e transporte intermunicipal.",
+              "O relatório técnico detalha a arquitetura de indexação local, o uso de memória RAM em CPU comum e a latência p95 por documento processado.",
+          ]
+          tok = Tokenizer.from_file(r"..\dist\pititinga-1\tokenizer.json")
+          tok.no_padding(); tok.no_truncation()
+
+          def make_text(target_tok):
+              raw = " ".join(SENTENCES * 25)
+              words = raw.split(" ")
+              lo, hi, best = 1, len(words), words[0]
+              while lo <= hi:
+                  mid = (lo + hi) // 2
+                  cand = " ".join(words[:mid])
+                  if len(tok.encode(cand, add_special_tokens=False).ids) <= target_tok:
+                      best = cand; lo = mid + 1
+                  else:
+                      hi = mid - 1
+              return best
+
+          corpora = {20: make_text(20), 120: make_text(120), 450: make_text(450)}
+
+          def tok_csr(texts):
+              encs = tok.encode_batch(texts, add_special_tokens=False)
+              flat, off = [], []
+              for e in encs:
+                  off.append(len(flat)); flat.extend(e.ids)
+              return torch.tensor(flat, dtype=torch.long), torch.tensor(off, dtype=torch.long)
+
+          # Pititinga-1 F32 PyTorch 4t
+          t0 = time.perf_counter()
+          pit_w = load_file(r"..\dist\pititinga-1\model.safetensors")["embeddings"].float()
+          pit_load_ms = (time.perf_counter() - t0) * 1e3
+
+          @torch.no_grad()
+          def run_pit(texts):
+              ids, off = tok_csr(texts)
+              return F.normalize(F.embedding_bag(ids, pit_w, off, mode="mean"), p=2, dim=1)
+
+          # Sardinha-1 F32 (dequant int8 -> F32 como eval_phase6_dan) PyTorch 4t
+          t0 = time.perf_counter()
+          st_t = load_file(r"..\dist\sardinha-1\model_int8.safetensors")
+          dq = lambda p: st_t[f"{p}.int8"].float() * st_t[f"{p}.scale"].float().unsqueeze(1)
+          emb_s = dq("0.embedding.weight")
+          ln0 = (st_t["1.norm.weight"].float(), st_t["1.norm.bias"].float())
+          d_up = (dq("2.linear.weight"), st_t["2.linear.bias"].float())
+          d_dn = (dq("3.linear.weight"), st_t["3.linear.bias"].float())
+          res_lns = [(st_t[f"{4+2*i}.norm.weight"].float(), st_t[f"{4+2*i}.norm.bias"].float()) for i in range(4)]
+          res_lins = [(dq(f"{5+2*i}.linear.weight"), st_t[f"{5+2*i}.linear.bias"].float()) for i in range(4)]
+          ln_out = (st_t["12.norm.weight"].float(), st_t["12.norm.bias"].float())
+          doc_l = (dq("13.sub_modules.document.0.linear.weight"), st_t["13.sub_modules.document.0.linear.bias"].float())
+          sar_load_ms = (time.perf_counter() - t0) * 1e3
+
+          @torch.no_grad()
+          def run_sar(texts):
+              ids, off = tok_csr(texts)
+              x = F.embedding_bag(ids, emb_s, off, mode="mean")
+              x = F.layer_norm(x, (640,), ln0[0], ln0[1], 1e-5)
+              x = F.linear(F.gelu(F.linear(x, d_up[0], d_up[1])), d_dn[0], d_dn[1])
+              for i in range(4):
+                  x = F.layer_norm(x, (768,), res_lns[i][0], res_lns[i][1], 1e-5)
+                  h = F.linear(x, res_lins[i][0], res_lins[i][1])
+                  x = (F.gelu(h) + x) if i < 3 else (h + x)
+              x = F.layer_norm(x, (768,), ln_out[0], ln_out[1], 1e-5)
+              y = F.linear(x, doc_l[0], doc_l[1]) + x
+              return F.normalize(y, p=2, dim=1)
+
+          def bench(fn, batch, target, warmup=3, iters=12):
+              texts = [corpora[target]] * batch
+              for _ in range(warmup):
+                  fn(texts)
+              ts = []
+              for _ in range(iters):
+                  t0 = time.perf_counter()
+                  fn(texts)
+                  ts.append((time.perf_counter() - t0) * 1e6)
+              ts.sort()
+              p50 = ts[len(ts) // 2]
+              docs_s = batch / (p50 / 1e6)
+              return p50, docs_s
+
+          pt = {"pititinga": {"load_ms": pit_load_ms}, "sardinha": {"load_ms": sar_load_ms}}
+          for target in (20, 120, 450):
+              pt["pititinga"][f"b1_{target}_us"] = bench(run_pit, 1, target)[0]
+              pt["pititinga"][f"b32_{target}_docs_s"] = bench(run_pit, 32, target, 2, 6)[1]
+              pt["sardinha"][f"b1_{target}_us"] = bench(run_sar, 1, target)[0]
+              pt["sardinha"][f"b32_{target}_docs_s"] = bench(run_sar, 32, target, 2, 6)[1]
+          pt["rss_mib"] = peak_rss_mib()
+
+          Path(r"target\win_bench\pytorch_4t.json").write_text(json.dumps(pt, indent=2), encoding="utf-8")
+
+          def load_cases(p):
+              d = json.loads(Path(p).read_text(encoding="utf-8"))
+              return d, {c["name"]: c for c in d["cases"]}
+
+          p1_d, p1 = load_cases(r"target\win_bench\pititinga_int8_1t.json")
+          p4_d, p4 = load_cases(r"target\win_bench\pititinga_int8_4t.json")
+          s4_d, s4 = load_cases(r"target\win_bench\sardinha_int8_4t.json")
+
+          lines = [
+              "==================================================================================================",
+              "COMPARATIVO WINDOWS x86_64 (MESMA VM: PyTorch 4t F32 vs Atlantico int8 AVX2)",
+              "==================================================================================================",
+              f"{'modelo / cenario':<28} {'PyTorch 4t':>16} {'Atlantico':>18} {'ganho':>10}",
+              "--------------------------------------------------------------------------------------------------",
+          ]
+          for t in (20, 120, 450):
+              pt_u = pt["pititinga"][f"b1_{t}_us"]
+              at_u = p1[f"a_b1_{t}"]["tot_p50_us"]
+              lines.append(f"{f'Pititinga b1 {t}t (p50)':<28} {pt_u:>13.1f} us {at_u:>12.1f} us (1t) {pt_u/at_u:>9.1f}x")
+          for t in (20, 120, 450):
+              pt_d = pt["pititinga"][f"b32_{t}_docs_s"]
+              at_d = p4[f"b_b32_{t}"]["docs_s"]
+              lines.append(f"{f'Pititinga b32 {t}t (docs/s)':<28} {pt_d:>16,.0f} {at_d:>18,.0f} {at_d/pt_d:>9.1f}x")
+          for t in (20, 120, 450):
+              pt_u = pt["sardinha"][f"b1_{t}_us"]
+              at_u = s4[f"a_b1_{t}"]["tot_p50_us"]
+              lines.append(f"{f'Sardinha  b1 {t}t (p50)':<28} {pt_u:>13.1f} us {at_u:>12.1f} us (4t) {pt_u/at_u:>9.1f}x")
+          for t in (20, 120, 450):
+              pt_d = pt["sardinha"][f"b32_{t}_docs_s"]
+              at_d = s4[f"b_b32_{t}"]["docs_s"]
+              lines.append(f"{f'Sardinha  b32 {t}t (docs/s)':<28} {pt_d:>16,.0f} {at_d:>18,.0f} {at_d/pt_d:>9.1f}x")
+          lines.append(f"{'RSS de pico (MiB)':<28} {pt['rss_mib']:>12.1f} MiB {s4_d['rss_end_mib']:>14.1f} MiB {pt['rss_mib']/max(s4_d['rss_end_mib'],1):>9.1f}x")
+          lines.append("==================================================================================================")
+          table = "\n".join(lines)
+          print(table)
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"]) if "GITHUB_STEP_SUMMARY" in os.environ else None
+          if summary_path:
+              with summary_path.open("a", encoding="utf-8") as f:
+                  f.write("## Comparativo Windows x86_64 (Atlântico vs PyTorch)\n\n```\n" + table + "\n```\n")
+          '@ | python -
+
+      - name: Publicar JSONs do benchmark Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-bench
+          path: target/win_bench/*.json
+          retention-days: 14
