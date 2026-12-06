@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use atlantico::capi::ABI_VERSION;
-use atlantico::config::{ModelConfig, ModelMode, StaticConfig};
+use atlantico::config::{AtlanticoConfig, ModelConfig, ModelMode};
 use atlantico::cpu::CpuInfo;
 use atlantico::metal;
 use atlantico::model::{validate_mrl_dim, Device, Encoder};
@@ -61,19 +61,52 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             cfg_path.display()
         ));
     }
-    let cfg = StaticConfig::from_json(
+    let cfg = AtlanticoConfig::from_json(
         &std::fs::read_to_string(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?,
     )?;
     println!("atlantico v{VERSION} (C ABI v{ABI_VERSION})");
-    println!("model: {}", cfg.model_id);
-    println!("mode: static");
-    println!("arch: {}", cfg.arch);
-    println!("dim: {}", cfg.dim);
-    println!("vocab_size: {}", cfg.vocab_size);
-    println!("weights_format: {}", cfg.weights_format);
-    println!("max_seq_len: {}", cfg.max_seq_len);
-    println!("pad_id: {}", cfg.pad_id);
-    println!("tokenizer_id: {}", cfg.tokenizer_id);
+    match cfg {
+        AtlanticoConfig::Static(cfg) => {
+            println!("model: {}", cfg.model_id);
+            println!("mode: static");
+            println!("arch: {}", cfg.arch);
+            println!("dim: {}", cfg.dim);
+            println!("vocab_size: {}", cfg.vocab_size);
+            println!("weights_format: {}", cfg.weights_format);
+            println!("max_seq_len: {}", cfg.max_seq_len);
+            println!("pad_id: {}", cfg.pad_id);
+            println!("tokenizer_id: {}", cfg.tokenizer_id);
+        }
+        AtlanticoConfig::StaticDan(cfg) => {
+            let dims = cfg
+                .mrl_dims
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("model: {}", cfg.model_id);
+            println!("mode: static-dan");
+            println!("arch: {}", cfg.arch);
+            println!(
+                "dims: emb={} hid={} out={} mrl=[{}]",
+                cfg.d_emb, cfg.d_hid, cfg.d_out, dims
+            );
+            println!(
+                "layers: n_res={} q_layers={} norm_eps={:e}",
+                cfg.n_res, cfg.q_layers, cfg.norm_eps
+            );
+            println!(
+                "routes: [{}] (default={})",
+                cfg.routes.join(","),
+                cfg.default_route
+            );
+            println!("vocab_size: {}", cfg.vocab_size);
+            println!("weights_format: {}", cfg.weights_format);
+            println!("max_seq_len: {}", cfg.max_seq_len);
+            println!("pad_id: {}", cfg.pad_id);
+            println!("tokenizer_id: {}", cfg.tokenizer_id);
+        }
+    }
     Ok(())
 }
 

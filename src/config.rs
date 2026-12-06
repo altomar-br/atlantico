@@ -373,6 +373,252 @@ impl StaticConfig {
     }
 }
 
+/// Contrato do `atlantico.json` para modelos `static-dan-v1` (Sardinha-1: Static-DAN assimetrico).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticDanConfig {
+    pub format_version: u32,
+    pub model_id: String,
+    pub arch: String,
+    pub vocab_size: usize,
+    pub d_emb: usize,
+    pub d_hid: usize,
+    pub d_out: usize,
+    pub n_res: usize,
+    pub q_layers: usize,
+    pub norm_eps: f32,
+    pub pooling: String,
+    pub normalize: String,
+    pub pad_id: usize,
+    pub tokenizer_id: String,
+    pub weights_format: String,
+    pub max_seq_len: usize,
+    pub default_route: String,
+    pub routes: Vec<String>,
+    pub mrl_dims: Vec<usize>,
+}
+
+impl StaticDanConfig {
+    pub const FORMAT_VERSION: u32 = 1;
+    pub const ARCH: &'static str = "static-dan-v1";
+
+    pub fn from_json(src: &str) -> Result<Self, String> {
+        let root = json::parse(src)?;
+        let obj = root
+            .as_object()
+            .ok_or("atlantico.json: raiz deve ser objeto")?;
+        let mut seen = std::collections::HashSet::new();
+        for (k, _) in obj {
+            if !seen.insert(k.as_str()) {
+                return Err(format!("atlantico.json: chave duplicada `{k}`"));
+            }
+            if !matches!(
+                k.as_str(),
+                "format_version"
+                    | "model_id"
+                    | "arch"
+                    | "vocab_size"
+                    | "d_emb"
+                    | "d_hid"
+                    | "d_out"
+                    | "n_res"
+                    | "q_layers"
+                    | "norm_eps"
+                    | "pooling"
+                    | "normalize"
+                    | "pad_id"
+                    | "tokenizer_id"
+                    | "weights_format"
+                    | "max_seq_len"
+                    | "default_route"
+                    | "routes"
+                    | "mrl_dims"
+            ) {
+                return Err(format!("atlantico.json: campo desconhecido `{k}`"));
+            }
+        }
+        let get = |k: &str| {
+            root.get(k)
+                .ok_or_else(|| format!("atlantico.json: campo `{k}` ausente"))
+        };
+        let uint = |k: &str| -> Result<usize, String> {
+            get(k)?
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("atlantico.json: `{k}` deve ser inteiro >= 0"))
+        };
+        let float = |k: &str| match get(k)? {
+            Value::Num(n) => Ok(*n as f32),
+            _ => Err(format!("atlantico.json: `{k}` deve ser numero")),
+        };
+        let text = |k: &str| -> Result<String, String> {
+            get(k)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("atlantico.json: `{k}` deve ser texto"))
+        };
+        let routes: Vec<String> = get("routes")?
+            .as_array()
+            .ok_or("atlantico.json: `routes` deve ser lista")?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "atlantico.json: item de `routes` deve ser texto".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        let mrl_dims: Vec<usize> = get("mrl_dims")?
+            .as_array()
+            .ok_or("atlantico.json: `mrl_dims` deve ser lista")?
+            .iter()
+            .map(|v| {
+                v.as_u64().map(|x| x as usize).ok_or_else(|| {
+                    "atlantico.json: item de `mrl_dims` deve ser inteiro".to_string()
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let format_version = u32::try_from(uint("format_version")?)
+            .map_err(|_| "atlantico.json: `format_version` fora de u32")?;
+        let cfg = Self {
+            format_version,
+            model_id: text("model_id")?,
+            arch: text("arch")?,
+            vocab_size: uint("vocab_size")?,
+            d_emb: uint("d_emb")?,
+            d_hid: uint("d_hid")?,
+            d_out: uint("d_out")?,
+            n_res: uint("n_res")?,
+            q_layers: uint("q_layers")?,
+            norm_eps: float("norm_eps")?,
+            pooling: text("pooling")?,
+            normalize: text("normalize")?,
+            pad_id: uint("pad_id")?,
+            tokenizer_id: text("tokenizer_id")?,
+            weights_format: text("weights_format")?,
+            max_seq_len: uint("max_seq_len")?,
+            default_route: text("default_route")?,
+            routes,
+            mrl_dims,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format_version != Self::FORMAT_VERSION {
+            return Err(format!(
+                "atlantico.json: format_version {} nao suportado (esperado {})",
+                self.format_version,
+                Self::FORMAT_VERSION
+            ));
+        }
+        if self.arch != Self::ARCH {
+            return Err(format!(
+                "atlantico.json: arch `{}` nao suportado (esperado `{}`)",
+                self.arch,
+                Self::ARCH
+            ));
+        }
+        if self.model_id.trim().is_empty() || self.tokenizer_id.trim().is_empty() {
+            return Err("atlantico.json: model_id e tokenizer_id obrigatorios".into());
+        }
+        if self.vocab_size == 0 || self.d_emb == 0 || self.d_hid == 0 || self.d_out == 0 {
+            return Err("atlantico.json: dimensoes devem ser > 0".into());
+        }
+        if !self.d_emb.is_multiple_of(32)
+            || !self.d_hid.is_multiple_of(32)
+            || !self.d_out.is_multiple_of(32)
+        {
+            return Err("atlantico.json: d_emb, d_hid e d_out devem ser multiplos de 32".into());
+        }
+        if self.n_res == 0 {
+            return Err("atlantico.json: n_res deve ser >= 1".into());
+        }
+        if !matches!(self.q_layers, 2 | 3) {
+            return Err(format!(
+                "atlantico.json: q_layers {} invalido (use 2 ou 3)",
+                self.q_layers
+            ));
+        }
+        if !self.norm_eps.is_finite() || self.norm_eps <= 0.0 {
+            return Err("atlantico.json: norm_eps deve ser finito e > 0".into());
+        }
+        if self.pad_id >= self.vocab_size {
+            return Err(format!(
+                "atlantico.json: pad_id {} fora do vocabulario {}",
+                self.pad_id, self.vocab_size
+            ));
+        }
+        if self.max_seq_len == 0 {
+            return Err("atlantico.json: max_seq_len deve ser > 0".into());
+        }
+        if self.pooling != "mean" || self.normalize != "l2" {
+            return Err(
+                "atlantico.json: static-dan-v1 requer pooling=`mean` e normalize=`l2`".into(),
+            );
+        }
+        if self.weights_format != "int8" {
+            return Err(format!(
+                "atlantico.json: weights_format `{}` nao suportado em static-dan-v1 (use `int8`)",
+                self.weights_format
+            ));
+        }
+        if self.routes.is_empty()
+            || !self
+                .routes
+                .iter()
+                .all(|r| matches!(r.as_str(), "document" | "query"))
+            || !self.routes.contains(&self.default_route)
+        {
+            return Err(
+                "atlantico.json: routes/default_route invalidos (use `document` e `query`)".into(),
+            );
+        }
+        if self.mrl_dims.is_empty()
+            || self.mrl_dims.iter().any(|&d| d == 0 || d > self.d_out)
+            || !self.mrl_dims.contains(&self.d_out)
+        {
+            return Err(format!(
+                "atlantico.json: mrl_dims invalidos para d_out={}",
+                self.d_out
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_mrl_dim(&self, dim: usize) -> Result<usize, String> {
+        if self.mrl_dims.contains(&dim) {
+            Ok(dim)
+        } else {
+            Err(format!(
+                "dimensao MRL {dim} invalida para {} (aceitas: {:?})",
+                self.model_id, self.mrl_dims
+            ))
+        }
+    }
+}
+
+/// Despacho unificado de `atlantico.json` para modelos da familia static.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AtlanticoConfig {
+    Static(StaticConfig),
+    StaticDan(StaticDanConfig),
+}
+
+impl AtlanticoConfig {
+    pub fn from_json(src: &str) -> Result<Self, String> {
+        let root = json::parse(src)?;
+        let arch = root
+            .get("arch")
+            .and_then(Value::as_str)
+            .ok_or("atlantico.json: campo `arch` ausente ou invalido")?;
+        match arch {
+            StaticConfig::ARCH => Ok(Self::Static(StaticConfig::from_json(src)?)),
+            StaticDanConfig::ARCH => Ok(Self::StaticDan(StaticDanConfig::from_json(src)?)),
+            other => Err(format!("atlantico.json: arch `{other}` nao suportado")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +727,47 @@ mod tests {
             ),
         ] {
             assert!(StaticConfig::from_json(&bad).is_err(), "aceitou {bad}");
+        }
+    }
+
+    const STATIC_DAN_JSON: &str = r#"{"format_version":1,"model_id":"altomar-br/sardinha-1","arch":"static-dan-v1","vocab_size":32768,"d_emb":640,"d_hid":2560,"d_out":768,"n_res":4,"q_layers":3,"norm_eps":1e-5,"pooling":"mean","normalize":"l2","pad_id":1,"tokenizer_id":"altomar-br/sururu-ptbr-32k","weights_format":"int8","max_seq_len":8192,"default_route":"document","routes":["document","query"],"mrl_dims":[768,512,384,256]}"#;
+
+    #[test]
+    fn static_dan_config_accepts_sardinha_and_dispatches() {
+        let cfg = StaticDanConfig::from_json(STATIC_DAN_JSON).unwrap();
+        assert_eq!(cfg.model_id, "altomar-br/sardinha-1");
+        assert_eq!((cfg.d_emb, cfg.d_hid, cfg.d_out), (640, 2_560, 768));
+        assert_eq!((cfg.n_res, cfg.q_layers), (4, 3));
+        assert_eq!(cfg.default_route, "document");
+        assert_eq!(cfg.validate_mrl_dim(384).unwrap(), 384);
+        assert!(cfg.validate_mrl_dim(128).is_err());
+
+        assert!(matches!(
+            AtlanticoConfig::from_json(STATIC_JSON).unwrap(),
+            AtlanticoConfig::Static(_)
+        ));
+        assert!(matches!(
+            AtlanticoConfig::from_json(STATIC_DAN_JSON).unwrap(),
+            AtlanticoConfig::StaticDan(_)
+        ));
+    }
+
+    #[test]
+    fn static_dan_config_rejects_invalid_fields() {
+        for bad in [
+            STATIC_DAN_JSON.replace(r#""q_layers":3"#, r#""q_layers":4"#),
+            STATIC_DAN_JSON.replace(r#""d_emb":640"#, r#""d_emb":641"#),
+            STATIC_DAN_JSON.replace(r#""n_res":4"#, r#""n_res":0"#),
+            STATIC_DAN_JSON.replace(r#""norm_eps":1e-5"#, r#""norm_eps":0.0"#),
+            STATIC_DAN_JSON.replace(r#""weights_format":"int8""#, r#""weights_format":"int4""#),
+            STATIC_DAN_JSON.replace(
+                r#""default_route":"document""#,
+                r#""default_route":"other""#,
+            ),
+            STATIC_DAN_JSON.replace(r#"[768,512,384,256]"#, r#"[512,384]"#),
+            STATIC_DAN_JSON.replace(r#""max_seq_len":8192"#, r#""max_seq_len":8192,"x":1"#),
+        ] {
+            assert!(StaticDanConfig::from_json(&bad).is_err(), "aceitou {bad}");
         }
     }
 }
