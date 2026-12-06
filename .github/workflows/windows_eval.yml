@@ -190,25 +190,27 @@ jobs:
       - name: Benchmark visual Atlantico (Pititinga-1 int8/int4 e Sardinha-1 int8)
         shell: pwsh
         run: |
+          $T = [Environment]::ProcessorCount
+          Write-Host "Threads nativas da VM: $T (sem oversubscription)"
           New-Item -ItemType Directory -Force -Path target\win_bench | Out-Null
           .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1 --profile all --threads 1 --json-out target\win_bench\pititinga_int8_1t.json
-          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1 --profile b --threads 4 --json-out target\win_bench\pititinga_int8_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1 --profile b --threads $T --json-out target\win_bench\pititinga_int8_mt.json
           .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1-int4 --profile all --threads 1 --json-out target\win_bench\pititinga_int4_1t.json
-          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1-int4 --profile b --threads 4 --json-out target\win_bench\pititinga_int4_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\pititinga-1-int4 --profile b --threads $T --json-out target\win_bench\pititinga_int4_mt.json
           .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads 1 --json-out target\win_bench\sardinha_int8_1t.json
-          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads 4 --json-out target\win_bench\sardinha_int8_4t.json
-          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --threads 4 --json-out target\win_bench\sardinha_query768_4t.json
-          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --dim 256 --threads 4 --json-out target\win_bench\sardinha_query256_4t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads $T --json-out target\win_bench\sardinha_int8_mt.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --threads $T --json-out target\win_bench\sardinha_query768_mt.json
+          .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --dim 256 --threads $T --json-out target\win_bench\sardinha_query256_mt.json
 
       - name: Validacao HTTP/1.1 Keep-Alive (float vs base64 no Windows)
         shell: pwsh
         run: |
           @'
-          import base64, http.client, json, struct, subprocess, time
+          import base64, http.client, json, os, struct, subprocess, time
 
           proc = subprocess.Popen(
               [r".\target\release\atlantico.exe", "serve", "--host", "127.0.0.1", "--port", "18765",
-               "--embed-model", r"..\dist\sardinha-1", "--threads", "4"],
+               "--embed-model", r"..\dist\sardinha-1", "--threads", str(os.cpu_count() or 2)],
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
           )
           try:
@@ -258,7 +260,7 @@ jobs:
               proc.wait(timeout=5)
           '@ | python -
 
-      - name: Baseline PyTorch 4t na mesma VM Windows + tabela comparativa
+      - name: Baseline PyTorch na mesma VM Windows + tabela comparativa
         if: inputs.run_pytorch_baseline
         shell: pwsh
         run: |
@@ -270,7 +272,8 @@ jobs:
           from safetensors.torch import load_file
           from tokenizers import Tokenizer
 
-          torch.set_num_threads(4)
+          n_threads = os.cpu_count() or 2
+          torch.set_num_threads(n_threads)
 
           class PMC(ctypes.Structure):
               _fields_ = [
@@ -279,11 +282,16 @@ jobs:
                   ("a", ctypes.c_size_t), ("b", ctypes.c_size_t), ("c", ctypes.c_size_t),
                   ("d", ctypes.c_size_t), ("e", ctypes.c_size_t), ("f", ctypes.c_size_t),
               ]
+          k32 = ctypes.windll.kernel32
+          k32.GetCurrentProcess.restype = ctypes.c_void_p
+          k32.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(PMC), ctypes.c_uint32]
+          k32.K32GetProcessMemoryInfo.restype = ctypes.c_int
+
           def peak_rss_mib():
               pmc = PMC()
               pmc.cb = ctypes.sizeof(PMC)
-              h = ctypes.windll.kernel32.GetCurrentProcess()
-              ctypes.windll.kernel32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+              if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                  return 0.0
               return pmc.PeakWorkingSetSize / (1024 * 1024)
 
           SENTENCES = [
@@ -384,14 +392,14 @@ jobs:
               return d, {c["name"]: c for c in d["cases"]}
 
           p1_d, p1 = load_cases(r"target\win_bench\pititinga_int8_1t.json")
-          p4_d, p4 = load_cases(r"target\win_bench\pititinga_int8_4t.json")
-          s4_d, s4 = load_cases(r"target\win_bench\sardinha_int8_4t.json")
+          pm_d, pm = load_cases(r"target\win_bench\pititinga_int8_mt.json")
+          sm_d, sm = load_cases(r"target\win_bench\sardinha_int8_mt.json")
 
           lines = [
               "==================================================================================================",
-              "COMPARATIVO WINDOWS x86_64 (MESMA VM: PyTorch 4t F32 vs Atlantico int8 AVX2)",
+              f"COMPARATIVO WINDOWS x86_64 ({n_threads}t nativo: PyTorch F32 vs Atlantico int8 AVX2+FMA)",
               "==================================================================================================",
-              f"{'modelo / cenario':<28} {'PyTorch 4t':>16} {'Atlantico':>18} {'ganho':>10}",
+              f"{'modelo / cenario':<28} {f'PyTorch {n_threads}t':>16} {'Atlantico':>18} {'ganho':>10}",
               "--------------------------------------------------------------------------------------------------",
           ]
           for t in (20, 120, 450):
@@ -400,17 +408,17 @@ jobs:
               lines.append(f"{f'Pititinga b1 {t}t (p50)':<28} {pt_u:>13.1f} us {at_u:>12.1f} us (1t) {pt_u/at_u:>9.1f}x")
           for t in (20, 120, 450):
               pt_d = pt["pititinga"][f"b32_{t}_docs_s"]
-              at_d = p4[f"b_b32_{t}"]["docs_s"]
+              at_d = pm[f"b_b32_{t}"]["docs_s"]
               lines.append(f"{f'Pititinga b32 {t}t (docs/s)':<28} {pt_d:>16,.0f} {at_d:>18,.0f} {at_d/pt_d:>9.1f}x")
           for t in (20, 120, 450):
               pt_u = pt["sardinha"][f"b1_{t}_us"]
-              at_u = s4[f"a_b1_{t}"]["tot_p50_us"]
-              lines.append(f"{f'Sardinha  b1 {t}t (p50)':<28} {pt_u:>13.1f} us {at_u:>12.1f} us (4t) {pt_u/at_u:>9.1f}x")
+              at_u = sm[f"a_b1_{t}"]["tot_p50_us"]
+              lines.append(f"{f'Sardinha  b1 {t}t (p50)':<28} {pt_u:>13.1f} us {at_u:>12.1f} us ({n_threads}t) {pt_u/at_u:>9.1f}x")
           for t in (20, 120, 450):
               pt_d = pt["sardinha"][f"b32_{t}_docs_s"]
-              at_d = s4[f"b_b32_{t}"]["docs_s"]
+              at_d = sm[f"b_b32_{t}"]["docs_s"]
               lines.append(f"{f'Sardinha  b32 {t}t (docs/s)':<28} {pt_d:>16,.0f} {at_d:>18,.0f} {at_d/pt_d:>9.1f}x")
-          lines.append(f"{'RSS de pico (MiB)':<28} {pt['rss_mib']:>12.1f} MiB {s4_d['rss_end_mib']:>14.1f} MiB {pt['rss_mib']/max(s4_d['rss_end_mib'],1):>9.1f}x")
+          lines.append(f"{'RSS de pico (MiB)':<28} {pt['rss_mib']:>12.1f} MiB {sm_d['rss_end_mib']:>14.1f} MiB {pt['rss_mib']/max(sm_d['rss_end_mib'],1):>9.1f}x")
           lines.append("==================================================================================================")
           table = "\n".join(lines)
           print(table)
