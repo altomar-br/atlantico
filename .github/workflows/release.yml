@@ -140,5 +140,6 @@ jobs:
           cat SHA256SUMS.txt
           TAG="${GITHUB_REF#refs/tags/}"
           gh release create "$TAG" *.tar.gz *.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
             --title "Atlântico $TAG" \
             --generate-notes
