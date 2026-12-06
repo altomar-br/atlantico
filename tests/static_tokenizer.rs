@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use atlantico::json::{self, Value};
 use atlantico::tokenizer::{Tokenizer, TokenizerKind};
 
 fn fixture() -> std::path::PathBuf {
@@ -100,4 +101,66 @@ fn sururu_32k_packs_singles_without_specials() {
     assert_eq!(batch.flat_ids, expected);
     assert_eq!(batch.cu_seqlens, cu);
     assert!(tok.pack_pairs(&[("a", "b")], 64).is_err());
+}
+
+fn fnv64(ids: &[u32]) -> String {
+    let h = ids.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &i| {
+        (h ^ u64::from(i)).wrapping_mul(0x100_0000_01B3)
+    });
+    format!("{h:016x}")
+}
+
+#[test]
+fn sururu_32k_matches_hf_corpus_parity() {
+    let tok = Tokenizer::from_file(&fixture()).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_data = std::fs::read_to_string(root.join("tests/data/tok_parity.jsonl")).unwrap();
+    let src_lines: Vec<&str> = src_data.lines().collect();
+    let parity_data = std::fs::read_to_string(root.join("tests/data/sururu_parity.jsonl")).unwrap();
+
+    let mut total_cases = 0usize;
+    let mut total_tokens = 0usize;
+    let mut full_8k = 0usize;
+    let mut fails = Vec::new();
+
+    for (ln, line) in parity_data.lines().enumerate() {
+        let rec = json::parse(line).unwrap();
+        let max_len = rec.get("max_len").and_then(Value::as_u64).unwrap() as usize;
+        let want_len = rec.get("len").and_then(Value::as_u64).unwrap() as usize;
+        let want_fnv = rec.get("fnv").and_then(Value::as_str).unwrap();
+
+        let owned_text: String;
+        let text: &str = if let Some(t) = rec.get("text").and_then(Value::as_str) {
+            t
+        } else {
+            let src_ln = rec.get("src_line").and_then(Value::as_u64).unwrap() as usize;
+            let field = rec.get("field").and_then(Value::as_str).unwrap();
+            let src_rec = json::parse(src_lines[src_ln]).unwrap();
+            owned_text = src_rec
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string();
+            &owned_text
+        };
+
+        let got = tok.encode_single(text, max_len);
+        total_cases += 1;
+        total_tokens += got.len();
+        if got.len() == 8_192 {
+            full_8k += 1;
+        }
+        if got.len() != want_len || fnv64(&got) != want_fnv {
+            fails.push(ln + 1);
+        }
+    }
+
+    println!("sururu_parity: casos={total_cases} tokens={total_tokens} full_8k={full_8k}");
+    assert!(total_cases >= 1_000 && full_8k >= 8);
+    assert!(
+        fails.is_empty(),
+        "{} divergencias em sururu_parity.jsonl, linhas: {:?}",
+        fails.len(),
+        &fails[..fails.len().min(20)]
+    );
 }
