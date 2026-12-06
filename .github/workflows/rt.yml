@@ -9,22 +9,50 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Rust
-        run: rustup component add rustfmt
-      - name: Format
-        run: cargo fmt -- --check
+      - name: Format (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          rustup component add rustfmt
+          cargo fmt -- --check
       - name: Unit tests
         run: cargo test --lib
       - name: Fast integration tests
         run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity --test static_dan_parity
-      - name: C ABI header and smoke test
+      - name: Build library and check examples
         run: |
           cargo build --lib
+          cargo check --examples
+      - name: C ABI smoke (Linux)
+        if: runner.os == 'Linux'
+        run: |
           cc -std=c11 -Wall -Wextra -Werror -I include tests/capi_c_smoke.c -L target/debug -latlantico -Wl,-rpath,'$ORIGIN' -lm -o target/debug/capi_c_smoke
           ./target/debug/capi_c_smoke
-      - name: Python ctypes SDK tests
+      - name: C ABI smoke (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I include tests/capi_c_smoke.c -L target/debug -latlantico -Wl,-rpath,@loader_path -lm -o target/debug/capi_c_smoke
+          ./target/debug/capi_c_smoke
+      - name: C ABI smoke (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          if (-not $vs) { throw "Visual Studio nao encontrado" }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /std:c11 /utf-8 /W4 /WX /I include tests\capi_c_smoke.c /Fo:target\debug\capi_c_smoke.obj /Fe:target\debug\capi_c_smoke.exe /link target\debug\atlantico.dll.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\debug\capi_c_smoke.exe
+      - name: Python ctypes SDK tests (Unix)
+        if: runner.os != 'Windows'
         run: python3 -m unittest -v python/test_static.py
+      - name: Python ctypes SDK tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m unittest -v python/test_static.py
