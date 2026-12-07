@@ -1009,12 +1009,12 @@ mod tests {
             }
         }
 
-        let sp_dir = root.join("../dist/sardinha-1-sparse");
+        let sp_dir = root.join("../dist/ambore-1");
         if sp_dir.join("atlantico.json").exists() {
             unsafe {
                 let cdir = CString::new(sp_dir.to_str().unwrap()).unwrap();
                 let h = atlantico_load(cdir.as_ptr(), ATLANTICO_DTYPE_F32, 2);
-                assert!(!h.is_null(), "falha ao carregar sardinha-1-sparse");
+                assert!(!h.is_null(), "falha ao carregar ambore-1");
                 assert_eq!(atlantico_model_mode(h), ATLANTICO_MODE_STATIC_SPARSE);
                 assert_eq!(atlantico_hidden_size(h), 32_768);
                 assert_eq!(atlantico_max_seq_len(h), 2048);

@@ -940,12 +940,12 @@ mod tests {
         }
     }
 
-    const STATIC_SPARSE_JSON: &str = r#"{"format_version":1,"model_id":"altomar-br/sardinha-1-sparse","arch":"static-sparse-v1","vocab_size":32768,"pad_id":1,"tokenizer_id":"altomar-br/sururu-ptbr-32k","max_seq_len":2048,"lowercase":true,"pool_exponent":0.7,"k1":0.2,"norm_coefficient":1.0,"length_exponent":0.45,"min_similarity":0.48,"n_neighbours":8,"min_diag_expand":0.25,"norm_scale":8.936}"#;
+    const STATIC_SPARSE_JSON: &str = r#"{"format_version":1,"model_id":"altomar-br/ambore-1","arch":"static-sparse-v1","vocab_size":32768,"pad_id":1,"tokenizer_id":"altomar-br/sururu-ptbr-32k","max_seq_len":2048,"lowercase":true,"pool_exponent":0.7,"k1":0.2,"norm_coefficient":1.0,"length_exponent":0.45,"min_similarity":0.48,"n_neighbours":8,"min_diag_expand":0.25,"norm_scale":8.936}"#;
 
     #[test]
     fn static_sparse_config_accepts_valid_and_dispatches() {
         let cfg = StaticSparseConfig::from_json(STATIC_SPARSE_JSON).unwrap();
-        assert_eq!(cfg.model_id, "altomar-br/sardinha-1-sparse");
+        assert_eq!(cfg.model_id, "altomar-br/ambore-1");
         assert_eq!(cfg.vocab_size, 32_768);
         assert!(cfg.lowercase);
         assert!((cfg.k1 - 0.2).abs() < 1e-6);

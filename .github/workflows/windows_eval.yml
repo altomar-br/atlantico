@@ -159,7 +159,90 @@ jobs:
           pit_cfg_i4 = dict(pit_cfg, weights_format="int4")
           (pit4_dir / "atlantico.json").write_text(json.dumps(pit_cfg_i4, indent=2) + "\n", encoding="utf-8")
 
-          print("[ok] dist/pititinga-1, dist/pititinga-1-int4 e dist/sardinha-1 prontos.")
+          # 3) Ambore-1 (static-sparse-v1 CSR derivado em numpy puro, 136.062 nnz)
+          from tokenizers import Tokenizer as HfTokenizer
+          amb_dir = dist / "ambore-1"
+          amb_dir.mkdir(parents=True, exist_ok=True)
+          sar_ts = load_file(str(sar_st))
+          E = sar_ts["0.embedding.weight.int8"].astype(np.float32) * sar_ts["0.embedding.weight.scale"].astype(np.float32)[:, None]
+          V = E.shape[0]
+          norms = np.linalg.norm(E, axis=1).astype(np.float32)
+          pos = norms > 0
+          norm_scale = float(np.median(norms[pos]))
+          diag = (norms / norm_scale).astype(np.float32)
+          En = np.zeros_like(E, dtype=np.float32)
+          En[pos] = E[pos] / norms[pos, None]
+          hf_tok = HfTokenizer.from_file(str(tok_src))
+          allowed = np.array(
+              [hf_tok.decode([i], skip_special_tokens=False) == hf_tok.decode([i], skip_special_tokens=False).lower() for i in range(V)],
+              dtype=bool,
+          )
+          tau, pre_k, max_k, min_diag = 0.48, 25, 8, 0.25
+          indptr = np.zeros(V + 1, dtype=np.int64)
+          idx_parts, val_parts = [], []
+          EnT = En.T
+          for start in range(0, V, 1024):
+              end = min(start + 1024, V)
+              sims = En[start:end] @ EnT
+              rows = np.arange(end - start)
+              sims[rows, start + rows] = -2.0
+              part = np.argpartition(sims, -pre_k, axis=1)[:, -pre_k:]
+              pvals = np.take_along_axis(sims, part, axis=1)
+              order = np.argsort(-pvals, axis=1)
+              top_i = np.take_along_axis(part, order, axis=1)
+              top_v = np.take_along_axis(pvals, order, axis=1)
+              for r in range(end - start):
+                  i = start + r
+                  cols, vals = [], []
+                  if diag[i] > 0.0:
+                      cols.append(i); vals.append(float(diag[i]))
+                  if diag[i] >= min_diag and allowed[i]:
+                      cnt = 0
+                      for j, c in zip(top_i[r], top_v[r]):
+                          ji = int(j); cf = float(c)
+                          if cf <= tau:
+                              break
+                          if not allowed[ji]:
+                              continue
+                          cols.append(ji)
+                          vals.append(float(np.float32(diag[i] * (cf - tau) / (1.0 - tau))))
+                          cnt += 1
+                          if cnt == max_k:
+                              break
+                  if cols:
+                      o = np.argsort(cols)
+                      idx_parts.append(np.asarray([cols[k] for k in o], dtype=np.int32))
+                      val_parts.append(np.asarray([vals[k] for k in o], dtype=np.float32))
+                  indptr[i + 1] = indptr[i] + len(cols)
+          amb_indices = np.concatenate(idx_parts)
+          amb_data = np.concatenate(val_parts)
+          assert len(amb_data) == 136062, f"nnz inesperado para ambore-1: {len(amb_data)}"
+          save_file(
+              {"embeddings.indptr": indptr, "embeddings.indices": amb_indices, "embeddings.data": amb_data},
+              str(amb_dir / "model.safetensors"),
+              metadata={"embeddings.shape": json.dumps([V, V])},
+          )
+          shutil.copy2(tok_src, amb_dir / "tokenizer.json")
+          (amb_dir / "atlantico.json").write_text(json.dumps({
+              "format_version": 1,
+              "model_id": "altomar-br/ambore-1",
+              "arch": "static-sparse-v1",
+              "vocab_size": V,
+              "pad_id": 1,
+              "tokenizer_id": "altomar-br/sururu-ptbr-32k",
+              "max_seq_len": 2048,
+              "lowercase": True,
+              "pool_exponent": 0.7,
+              "k1": 0.2,
+              "norm_coefficient": 1.0,
+              "length_exponent": 0.45,
+              "min_similarity": tau,
+              "n_neighbours": max_k,
+              "min_diag_expand": min_diag,
+              "norm_scale": norm_scale,
+          }, indent=2) + "\n", encoding="utf-8")
+
+          print("[ok] dist/pititinga-1, dist/pititinga-1-int4, dist/sardinha-1 e dist/ambore-1 prontos.")
           '@ | python -
 
       - name: Build release (bin, dll e bench_static)
@@ -169,12 +252,13 @@ jobs:
           .\target\release\atlantico.exe info
           .\target\release\atlantico.exe info --model ..\dist\pititinga-1
           .\target\release\atlantico.exe info --model ..\dist\sardinha-1
+          .\target\release\atlantico.exe info --model ..\dist\ambore-1
 
       - name: Testes unitarios e paridade com pesos reais (Windows x86_64 AVX2)
         shell: pwsh
         run: |
           cargo test --release --lib
-          cargo test --release --test static_tokenizer --test static_parity --test static_dan_parity -- --nocapture
+          cargo test --release --test static_tokenizer --test static_parity --test static_dan_parity --test static_sparse_parity -- --nocapture
 
       - name: C ABI (MSVC release) e Python ctypes (atlantico.dll) com pesos reais
         shell: pwsh
@@ -185,9 +269,10 @@ jobs:
           .\target\release\capi_c_smoke.exe
           .\target\release\capi_c_smoke.exe ..\dist\pititinga-1
           .\target\release\capi_c_smoke.exe ..\dist\sardinha-1
+          .\target\release\capi_c_smoke.exe ..\dist\ambore-1
           python -m unittest -v python/test_static.py
 
-      - name: Benchmark visual Atlantico (Pititinga-1 int8/int4 e Sardinha-1 int8)
+      - name: Benchmark visual Atlantico (Pititinga-1 int8/int4, Sardinha-1 int8 e Ambore-1 sparse)
         shell: pwsh
         run: |
           $T = [Environment]::ProcessorCount
@@ -201,6 +286,9 @@ jobs:
           .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile all --threads $T --json-out target\win_bench\sardinha_int8_mt.json
           .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --threads $T --json-out target\win_bench\sardinha_query768_mt.json
           .\target\release\examples\bench_static.exe --model ..\dist\sardinha-1 --profile a --route query --dim 256 --threads $T --json-out target\win_bench\sardinha_query256_mt.json
+          .\target\release\examples\bench_static.exe --model ..\dist\ambore-1 --profile a --threads 1 --json-out target\win_bench\ambore_doc_1t.json
+          .\target\release\examples\bench_static.exe --model ..\dist\ambore-1 --profile b --threads $T --json-out target\win_bench\ambore_doc_mt.json
+          .\target\release\examples\bench_static.exe --model ..\dist\ambore-1 --profile a --route query --threads 1 --json-out target\win_bench\ambore_query_1t.json
 
       - name: Validacao HTTP/1.1 Keep-Alive (float vs base64 no Windows)
         shell: pwsh

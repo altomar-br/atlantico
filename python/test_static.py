@@ -151,8 +151,8 @@ class TestAtlanticoPythonStatic(unittest.TestCase):
             with self.assertRaises(AtlanticoError):
                 m.rerank_scores("query", texts[:2])
 
-    def test_sardinha_static_sparse_sdk(self) -> None:
-        model_dir = CRATE_ROOT / "../dist/sardinha-1-sparse"
+    def test_ambore_static_sparse_sdk(self) -> None:
+        model_dir = CRATE_ROOT / "../dist/ambore-1"
         if not (model_dir / "atlantico.json").is_file():
             self.skipTest(f"{model_dir} ausente")
 

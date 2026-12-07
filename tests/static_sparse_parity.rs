@@ -1,6 +1,6 @@
 //! Paridade do modo `static-sparse-v1` contra a referencia Python (`build_eval_sparse.py`).
 //! Fixture: `tests/data/static_sparse_parity.jsonl` (20 textos PT-BR, incl. vazio, acentos e >2048 tok).
-//! Pesos: `../dist/sardinha-1-sparse`; sem o diretorio, o teste e pulado (mesma convencao do CI).
+//! Pesos: `../dist/ambore-1`; sem o diretorio, o teste e pulado (mesma convencao do CI).
 
 use std::path::Path;
 
@@ -29,7 +29,7 @@ fn parse_f32_vec(v: &Value) -> Vec<f32> {
 #[test]
 fn static_sparse_matches_python_reference_and_threads() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let model_dir = root.join("../dist/sardinha-1-sparse");
+    let model_dir = root.join("../dist/ambore-1");
     if !model_dir.join("atlantico.json").exists() {
         eprintln!(
             "PULADO: {} ausente; exporte o modelo antes de rodar",

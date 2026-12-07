@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn sparse_model_loads_and_matches_batch_vs_single_when_present() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist/sardinha-1-sparse");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist/ambore-1");
         if !dir.join("atlantico.json").exists() {
             return;
         }
