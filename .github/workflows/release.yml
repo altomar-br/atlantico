@@ -81,7 +81,7 @@ jobs:
             cp target/release/libatlantico.so "${STAGE}/"
           fi
           cp include/atlantico.h "${STAGE}/include/"
-          cp python/atlantico.py "${STAGE}/python/"
+          cp python/atlantico.py python/demo_ambore.py "${STAGE}/python/"
           cp LICENSE-RUNTIME NOTICE README.md "${STAGE}/"
           cp -r licenses "${STAGE}/"
           tar -czf "release_assets/${PKG}.tar.gz" -C dist_stage "${PKG}"
@@ -103,7 +103,7 @@ jobs:
           Copy-Item target\release\atlantico.dll "$stage\"
           Copy-Item target\release\atlantico.dll.lib "$stage\"
           Copy-Item include\atlantico.h "$stage\include\"
-          Copy-Item python\atlantico.py "$stage\python\"
+          Copy-Item python\atlantico.py, python\demo_ambore.py "$stage\python\"
           Copy-Item LICENSE-RUNTIME, NOTICE, README.md "$stage\"
           Copy-Item -Recurse licenses "$stage\licenses"
           $zip = "release_assets\$pkg.zip"

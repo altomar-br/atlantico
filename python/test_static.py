@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -178,6 +180,43 @@ class TestAtlanticoPythonStatic(unittest.TestCase):
 
             with self.assertRaises(AtlanticoError):
                 m.embed(["teste"])
+
+    def test_find_library_resolves_release_package_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_dir = root / "python"
+            py_dir.mkdir()
+            fake_lib = root / atlantico._lib_filename()
+            fake_lib.write_bytes(b"")
+
+            old_file = atlantico.__file__
+            old_env = os.environ.pop("ATLANTICO_RT_LIB", None)
+            try:
+                atlantico.__file__ = str(py_dir / "atlantico.py")
+                self.assertEqual(find_library().resolve(), fake_lib.resolve())
+            finally:
+                atlantico.__file__ = old_file
+                if old_env is not None:
+                    os.environ["ATLANTICO_RT_LIB"] = old_env
+
+    def test_demo_ambore_index_and_rrf(self) -> None:
+        import demo_ambore  # noqa: E402
+
+        inv = demo_ambore.InvertedIndex()
+        inv.add(0, [2, 5], [1.5, 0.5])
+        inv.add(1, [2, 9], [0.4, 2.0])
+        self.assertAlmostEqual(inv.avg_nnz, 2.0)
+
+        hits = inv.search([2, 9], [1.0, 1.0])
+        self.assertEqual([doc_id for doc_id, _ in hits], [1, 0])
+        self.assertAlmostEqual(hits[0][1], 2.4)
+        self.assertAlmostEqual(hits[1][1], 1.5)
+        self.assertEqual(inv.search([999], [1.0]), [])
+
+        fused = demo_ambore.rrf_fuse(([0, 1], [1, 0]), k=60)
+        self.assertEqual([doc_id for doc_id, _ in fused], [0, 1])
+        self.assertAlmostEqual(fused[0][1], (1.0 / 61.0) + (1.0 / 62.0))
+        self.assertAlmostEqual(fused[0][1], fused[1][1])
 
 
 if __name__ == "__main__":

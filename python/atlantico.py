@@ -1,8 +1,7 @@
 """SDK Python fino (ctypes, apenas stdlib) para o motor de inferencia atlantico.
 
 Zero dependencia de PyTorch, NumPy ou transformers. Carrega `libatlantico.{dylib,so,dll}`
-e expoe embeddings (`mean + L2`, com Matryoshka e roteamento `document`/`query` no static-dan)
-e reranking cross-encoder.
+e expoe embeddings esparsos (`static-sparse`), embeddings densos (`mean + L2`) e reranking.
 """
 
 from __future__ import annotations
@@ -90,6 +89,7 @@ def find_library(lib_path: str | os.PathLike[str] | None = None) -> Path:
     candidates.extend(
         [
             here / fname,
+            crate_root / fname,
             crate_root / "target" / "release" / fname,
             crate_root / "target" / "debug" / fname,
         ]
