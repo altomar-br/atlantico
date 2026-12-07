@@ -180,6 +180,12 @@ impl ServerState {
                         let id = model.model_id().to_string();
                         Some(EmbedModel::StaticDan(LoadedStaticDan { id, model }))
                     }
+                    AtlanticoConfig::StaticSparse(_) => {
+                        return Err(
+                            "servidor /v1/embeddings espera modelo denso; static-sparse usa C ABI ou CLI"
+                                .into(),
+                        );
+                    }
                 }
             }
             Some(dir) => {

@@ -11,6 +11,7 @@ use atlantico::model::{validate_mrl_dim, Device, Encoder};
 use atlantico::server::{self, dtype_name, parse_dtype_str, ServerConfig};
 use atlantico::static_dan::{DanRoute, StaticDanModel};
 use atlantico::static_model::StaticModel;
+use atlantico::static_sparse::{SparseRoute, SparseVec, StaticSparseModel};
 use atlantico::tokenizer::Tokenizer;
 use atlantico::vulkan;
 use atlantico::weights::DType;
@@ -107,6 +108,26 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             println!("pad_id: {}", cfg.pad_id);
             println!("tokenizer_id: {}", cfg.tokenizer_id);
         }
+        AtlanticoConfig::StaticSparse(cfg) => {
+            println!("model: {}", cfg.model_id);
+            println!("mode: static-sparse");
+            println!("arch: {}", cfg.arch);
+            println!("vocab_size: {}", cfg.vocab_size);
+            println!("max_seq_len: {}", cfg.max_seq_len);
+            println!("lowercase: {}", cfg.lowercase);
+            println!(
+                "params: k1={} norm_coef={} len_exp={} pool_exp={} min_sim={} n_neighbours={} min_diag_expand={}",
+                cfg.k1,
+                cfg.norm_coefficient,
+                cfg.length_exponent,
+                cfg.pool_exponent,
+                cfg.min_similarity,
+                cfg.n_neighbours,
+                cfg.min_diag_expand
+            );
+            println!("pad_id: {}", cfg.pad_id);
+            println!("tokenizer_id: {}", cfg.tokenizer_id);
+        }
     }
     Ok(())
 }
@@ -148,6 +169,33 @@ fn print_embeddings(dim: usize, embs: &[f32], total_tokens: usize) {
             let _ = write!(out, "{x}");
         }
         out.push(']');
+    }
+    let _ = write!(out, r#"],"usage":{{"total_tokens":{total_tokens}}}}}"#);
+    println!("{out}");
+}
+
+fn print_sparse_embeddings(dim: usize, vecs: &[SparseVec], total_tokens: usize) {
+    let mut out = String::with_capacity(128 + vecs.len() * 256);
+    let _ = write!(out, r#"{{"dim":{dim},"vectors":["#);
+    for (idx, v) in vecs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"indices":["#);
+        for (j, &c) in v.indices.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{c}");
+        }
+        out.push_str(r#"],"values":["#);
+        for (j, &x) in v.values.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{x}");
+        }
+        out.push_str("]}");
     }
     let _ = write!(out, r#"],"usage":{{"total_tokens":{total_tokens}}}}}"#);
     println!("{out}");
@@ -291,6 +339,41 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
                     model.num_threads(),
                     texts.len(),
                     dim,
+                    total_tokens,
+                    load_s,
+                    run_s * 1e3,
+                    total_tokens as f64 / run_s.max(1e-9),
+                );
+            }
+            AtlanticoConfig::StaticSparse(_) => {
+                if mrl_dim.is_some() {
+                    return Err("modelo static-sparse nao suporta --dim".into());
+                }
+                let t_load = Instant::now();
+                let model = StaticSparseModel::load_with_threads(Path::new(&dir), threads)?;
+                let load_s = t_load.elapsed().as_secs_f64();
+                let route = match route_opt {
+                    None | Some(DanRoute::Document) => SparseRoute::Document,
+                    Some(DanRoute::Query) => SparseRoute::Query,
+                };
+                let cap_len = if max_len == 0 {
+                    model.max_seq_len()
+                } else {
+                    max_len.min(model.max_seq_len())
+                };
+                let t_run = Instant::now();
+                let (vecs, total_tokens) = model.encode_batch(&refs, route, cap_len)?;
+                let run_s = t_run.elapsed().as_secs_f64();
+                print_sparse_embeddings(model.vocab_size(), &vecs, total_tokens);
+                let total_nnz: usize = vecs.iter().map(SparseVec::nnz).sum();
+                eprintln!(
+                    "[embed-sparse] device=cpu model={} route={} threads={} docs={} vocab={} nnz={} tokens={} load={:.2}s run={:.2}ms ({:.0} tok/s)",
+                    model.model_id(),
+                    route.as_str(),
+                    model.num_threads(),
+                    texts.len(),
+                    model.vocab_size(),
+                    total_nnz,
                     total_tokens,
                     load_s,
                     run_s * 1e3,

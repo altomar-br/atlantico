@@ -38,7 +38,8 @@ typedef enum atlantico_route_t {
 typedef enum atlantico_model_mode_t {
     ATLANTICO_MODE_ENCODER = 0,
     ATLANTICO_MODE_STATIC = 1,
-    ATLANTICO_MODE_STATIC_DAN = 2
+    ATLANTICO_MODE_STATIC_DAN = 2,
+    ATLANTICO_MODE_STATIC_SPARSE = 3
 } atlantico_model_mode_t;
 
 typedef enum atlantico_status_t {
@@ -121,6 +122,27 @@ int32_t atlantico_embed_batch_routed(
     uint32_t max_len,
     float *out_buf,
     size_t out_cap,
+    uint64_t *out_total_tokens
+);
+
+/* Gera embedding esparso canonico (`indices` crescentes + `values`) para um texto UTF-8.
+ * Aplica-se a modelos `ATLANTICO_MODE_STATIC_SPARSE`.
+ * - route: `ATLANTICO_ROUTE_DEFAULT` / `DOCUMENT` (expansao CSR + saturacao) ou `QUERY` (encoding-free).
+ * - max_len: 0 usa `max_seq_len` do modelo (2048).
+ * - out_nnz: obrigatorio; recebe sempre o numero real de elementos nao nulos (`nnz`).
+ * - Se `out_cap < nnz`, retorna `ATLANTICO_ERR_BUFFER_TOO_SMALL` sem gravar nos buffers
+ *   (permite sondagem com `out_cap = 0` e `out_indices = out_values = NULL`).
+ * - out_total_tokens: opcional (pode ser NULL).
+ */
+int32_t atlantico_embed_sparse(
+    const atlantico_handle_t *handle,
+    const char *text,
+    uint32_t route,
+    uint32_t max_len,
+    uint32_t *out_indices,
+    float *out_values,
+    size_t out_cap,
+    size_t *out_nnz,
     uint64_t *out_total_tokens
 );
 

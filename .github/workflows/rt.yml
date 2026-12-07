@@ -27,7 +27,7 @@ jobs:
       - name: Unit tests
         run: cargo test --lib
       - name: Fast integration tests
-        run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity --test static_dan_parity
+        run: cargo test --test static_tokenizer --test tokenizer_parity --test static_parity --test static_dan_parity --test static_sparse_parity
       - name: Build library and check examples
         run: |
           cargo build --lib

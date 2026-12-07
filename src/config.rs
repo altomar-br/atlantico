@@ -597,11 +597,179 @@ impl StaticDanConfig {
     }
 }
 
+/// Contrato do `atlantico.json` para modelos `static-sparse-v1` (recuperacao esparsa estatica CSR).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticSparseConfig {
+    pub format_version: u32,
+    pub model_id: String,
+    pub arch: String,
+    pub vocab_size: usize,
+    pub pad_id: usize,
+    pub tokenizer_id: String,
+    pub max_seq_len: usize,
+    pub lowercase: bool,
+    pub pool_exponent: f32,
+    pub k1: f32,
+    pub norm_coefficient: f32,
+    pub length_exponent: f32,
+    pub min_similarity: f32,
+    pub n_neighbours: usize,
+    pub min_diag_expand: f32,
+    pub norm_scale: f32,
+}
+
+impl StaticSparseConfig {
+    pub const FORMAT_VERSION: u32 = 1;
+    pub const ARCH: &'static str = "static-sparse-v1";
+
+    pub fn from_json(src: &str) -> Result<Self, String> {
+        let root = json::parse(src)?;
+        let obj = root
+            .as_object()
+            .ok_or("atlantico.json: raiz deve ser objeto")?;
+        let mut seen = std::collections::HashSet::new();
+        for (k, _) in obj {
+            if !seen.insert(k.as_str()) {
+                return Err(format!("atlantico.json: chave duplicada `{k}`"));
+            }
+            if !matches!(
+                k.as_str(),
+                "format_version"
+                    | "model_id"
+                    | "arch"
+                    | "vocab_size"
+                    | "pad_id"
+                    | "tokenizer_id"
+                    | "max_seq_len"
+                    | "lowercase"
+                    | "pool_exponent"
+                    | "k1"
+                    | "norm_coefficient"
+                    | "length_exponent"
+                    | "min_similarity"
+                    | "n_neighbours"
+                    | "min_diag_expand"
+                    | "norm_scale"
+            ) {
+                return Err(format!("atlantico.json: campo desconhecido `{k}`"));
+            }
+        }
+        let get = |k: &str| {
+            root.get(k)
+                .ok_or_else(|| format!("atlantico.json: campo `{k}` ausente"))
+        };
+        let uint = |k: &str| -> Result<usize, String> {
+            get(k)?
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("atlantico.json: `{k}` deve ser inteiro >= 0"))
+        };
+        let float = |k: &str| -> Result<f32, String> {
+            match get(k)? {
+                Value::Num(n) => Ok(*n as f32),
+                _ => Err(format!("atlantico.json: `{k}` deve ser numero")),
+            }
+        };
+        let flag = |k: &str| -> Result<bool, String> {
+            match get(k)? {
+                Value::Bool(b) => Ok(*b),
+                _ => Err(format!("atlantico.json: `{k}` deve ser booleano")),
+            }
+        };
+        let text = |k: &str| -> Result<String, String> {
+            get(k)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("atlantico.json: `{k}` deve ser texto"))
+        };
+        let format_version = u32::try_from(uint("format_version")?)
+            .map_err(|_| "atlantico.json: `format_version` fora de u32")?;
+        let cfg = Self {
+            format_version,
+            model_id: text("model_id")?,
+            arch: text("arch")?,
+            vocab_size: uint("vocab_size")?,
+            pad_id: uint("pad_id")?,
+            tokenizer_id: text("tokenizer_id")?,
+            max_seq_len: uint("max_seq_len")?,
+            lowercase: flag("lowercase")?,
+            pool_exponent: float("pool_exponent")?,
+            k1: float("k1")?,
+            norm_coefficient: float("norm_coefficient")?,
+            length_exponent: float("length_exponent")?,
+            min_similarity: float("min_similarity")?,
+            n_neighbours: uint("n_neighbours")?,
+            min_diag_expand: float("min_diag_expand")?,
+            norm_scale: float("norm_scale")?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format_version != Self::FORMAT_VERSION {
+            return Err(format!(
+                "atlantico.json: format_version {} nao suportado (esperado {})",
+                self.format_version,
+                Self::FORMAT_VERSION
+            ));
+        }
+        if self.arch != Self::ARCH {
+            return Err(format!(
+                "atlantico.json: arch `{}` nao suportado (esperado `{}`)",
+                self.arch,
+                Self::ARCH
+            ));
+        }
+        if self.model_id.trim().is_empty() {
+            return Err("atlantico.json: model_id vazio".into());
+        }
+        if self.tokenizer_id.trim().is_empty() {
+            return Err("atlantico.json: tokenizer_id vazio".into());
+        }
+        if self.vocab_size == 0 {
+            return Err("atlantico.json: vocab_size deve ser > 0".into());
+        }
+        if self.pad_id >= self.vocab_size {
+            return Err(format!(
+                "atlantico.json: pad_id {} fora do vocabulario {}",
+                self.pad_id, self.vocab_size
+            ));
+        }
+        if self.max_seq_len == 0 {
+            return Err("atlantico.json: max_seq_len deve ser > 0".into());
+        }
+        if !self.pool_exponent.is_finite() || self.pool_exponent <= 0.0 {
+            return Err("atlantico.json: pool_exponent deve ser finito e > 0".into());
+        }
+        if !self.k1.is_finite() || self.k1 <= 0.0 {
+            return Err("atlantico.json: k1 deve ser finito e > 0".into());
+        }
+        if !self.norm_coefficient.is_finite() {
+            return Err("atlantico.json: norm_coefficient deve ser finito".into());
+        }
+        if !self.length_exponent.is_finite() {
+            return Err("atlantico.json: length_exponent deve ser finito".into());
+        }
+        if !self.min_similarity.is_finite() {
+            return Err("atlantico.json: min_similarity deve ser finito".into());
+        }
+        if !self.min_diag_expand.is_finite() || self.min_diag_expand < 0.0 {
+            return Err("atlantico.json: min_diag_expand deve ser finito e >= 0".into());
+        }
+        if !self.norm_scale.is_finite() || self.norm_scale <= 0.0 {
+            return Err("atlantico.json: norm_scale deve ser finito e > 0".into());
+        }
+        Ok(())
+    }
+}
+
 /// Despacho unificado de `atlantico.json` para modelos da familia static.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtlanticoConfig {
     Static(StaticConfig),
     StaticDan(StaticDanConfig),
+    StaticSparse(StaticSparseConfig),
 }
 
 impl AtlanticoConfig {
@@ -614,6 +782,7 @@ impl AtlanticoConfig {
         match arch {
             StaticConfig::ARCH => Ok(Self::Static(StaticConfig::from_json(src)?)),
             StaticDanConfig::ARCH => Ok(Self::StaticDan(StaticDanConfig::from_json(src)?)),
+            StaticSparseConfig::ARCH => Ok(Self::StaticSparse(StaticSparseConfig::from_json(src)?)),
             other => Err(format!("atlantico.json: arch `{other}` nao suportado")),
         }
     }
@@ -768,6 +937,42 @@ mod tests {
             STATIC_DAN_JSON.replace(r#""max_seq_len":8192"#, r#""max_seq_len":8192,"x":1"#),
         ] {
             assert!(StaticDanConfig::from_json(&bad).is_err(), "aceitou {bad}");
+        }
+    }
+
+    const STATIC_SPARSE_JSON: &str = r#"{"format_version":1,"model_id":"altomar-br/sardinha-1-sparse","arch":"static-sparse-v1","vocab_size":32768,"pad_id":1,"tokenizer_id":"altomar-br/sururu-ptbr-32k","max_seq_len":2048,"lowercase":true,"pool_exponent":0.7,"k1":0.2,"norm_coefficient":1.0,"length_exponent":0.45,"min_similarity":0.48,"n_neighbours":8,"min_diag_expand":0.25,"norm_scale":8.936}"#;
+
+    #[test]
+    fn static_sparse_config_accepts_valid_and_dispatches() {
+        let cfg = StaticSparseConfig::from_json(STATIC_SPARSE_JSON).unwrap();
+        assert_eq!(cfg.model_id, "altomar-br/sardinha-1-sparse");
+        assert_eq!(cfg.vocab_size, 32_768);
+        assert!(cfg.lowercase);
+        assert!((cfg.k1 - 0.2).abs() < 1e-6);
+        assert!(matches!(
+            AtlanticoConfig::from_json(STATIC_SPARSE_JSON).unwrap(),
+            AtlanticoConfig::StaticSparse(_)
+        ));
+    }
+
+    #[test]
+    fn static_sparse_config_rejects_invalid_fields() {
+        for bad in [
+            STATIC_SPARSE_JSON.replace(r#""format_version":1"#, r#""format_version":2"#),
+            STATIC_SPARSE_JSON.replace(r#""vocab_size":32768"#, r#""vocab_size":0"#),
+            STATIC_SPARSE_JSON.replace(r#""pad_id":1"#, r#""pad_id":32768"#),
+            STATIC_SPARSE_JSON.replace(r#""max_seq_len":2048"#, r#""max_seq_len":0"#),
+            STATIC_SPARSE_JSON.replace(r#""k1":0.2"#, r#""k1":0.0"#),
+            STATIC_SPARSE_JSON.replace(r#""pool_exponent":0.7"#, r#""pool_exponent":0.0"#),
+            STATIC_SPARSE_JSON.replace(r#""norm_scale":8.936"#, r#""norm_scale":0.0"#),
+            STATIC_SPARSE_JSON.replace(r#""lowercase":true"#, r#""lowercase":1"#),
+            STATIC_SPARSE_JSON.replace(r#""k1":0.2"#, r#""k1":0.2,"extra":1"#),
+            STATIC_SPARSE_JSON.replace(r#""k1":0.2"#, r#""k1":0.2,"k1":0.2"#),
+        ] {
+            assert!(
+                StaticSparseConfig::from_json(&bad).is_err(),
+                "aceitou {bad}"
+            );
         }
     }
 }

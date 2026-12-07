@@ -15,11 +15,13 @@ use atlantico::cpu::CpuInfo;
 use atlantico::json::quote_str;
 use atlantico::static_dan::{DanRoute, StaticDanModel};
 use atlantico::static_model::StaticModel;
+use atlantico::static_sparse::{SparseRoute, StaticSparseModel};
 use atlantico::tokenizer::{Tokenizer, TokenizerKind};
 
 enum BenchModel {
     Static(StaticModel),
     StaticDan(StaticDanModel),
+    StaticSparse(StaticSparseModel),
 }
 
 impl BenchModel {
@@ -34,6 +36,9 @@ impl BenchModel {
             AtlanticoConfig::StaticDan(_) => Ok(Self::StaticDan(
                 StaticDanModel::load_with_threads(dir, threads)?,
             )),
+            AtlanticoConfig::StaticSparse(_) => Ok(Self::StaticSparse(
+                StaticSparseModel::load_with_threads(dir, threads)?,
+            )),
         }
     }
 
@@ -41,6 +46,7 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.model_id(),
             Self::StaticDan(m) => m.model_id(),
+            Self::StaticSparse(m) => m.model_id(),
         }
     }
 
@@ -48,6 +54,7 @@ impl BenchModel {
         match self {
             Self::Static(_) => "static-embedding-v1",
             Self::StaticDan(_) => "static-dan-v1",
+            Self::StaticSparse(_) => "static-sparse-v1",
         }
     }
 
@@ -55,6 +62,7 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.weights_format(),
             Self::StaticDan(m) => m.weights_format(),
+            Self::StaticSparse(_) => "csr-f32",
         }
     }
 
@@ -62,6 +70,7 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.vocab_size(),
             Self::StaticDan(m) => m.vocab_size(),
+            Self::StaticSparse(m) => m.vocab_size(),
         }
     }
 
@@ -69,6 +78,7 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.max_seq_len(),
             Self::StaticDan(m) => m.max_seq_len(),
+            Self::StaticSparse(m) => m.max_seq_len(),
         }
     }
 
@@ -76,6 +86,7 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.weight_bytes(),
             Self::StaticDan(m) => m.weight_bytes(),
+            Self::StaticSparse(m) => m.weight_bytes(),
         }
     }
 
@@ -83,7 +94,12 @@ impl BenchModel {
         match self {
             Self::Static(m) => m.num_threads(),
             Self::StaticDan(m) => m.num_threads(),
+            Self::StaticSparse(m) => m.num_threads(),
         }
+    }
+
+    fn is_lowercase(&self) -> bool {
+        matches!(self, Self::StaticSparse(m) if m.config().lowercase)
     }
 
     fn embed(
@@ -92,12 +108,27 @@ impl BenchModel {
         max_len: usize,
         route: Option<DanRoute>,
         mrl_dim: Option<usize>,
-    ) -> Result<(Vec<f32>, usize), String> {
+    ) -> Result<(usize, usize), String> {
         match self {
-            Self::Static(m) => m.embed(texts, max_len),
+            Self::Static(m) => {
+                let (v, toks) = m.embed(texts, max_len)?;
+                let len = black_box(v).len();
+                Ok((len, toks))
+            }
             Self::StaticDan(m) => {
                 let r = route.unwrap_or_else(|| m.default_route());
-                m.embed(texts, r, mrl_dim, max_len)
+                let (v, toks) = m.embed(texts, r, mrl_dim, max_len)?;
+                let len = black_box(v).len();
+                Ok((len, toks))
+            }
+            Self::StaticSparse(m) => {
+                let r = match route {
+                    None | Some(DanRoute::Document) => SparseRoute::Document,
+                    Some(DanRoute::Query) => SparseRoute::Query,
+                };
+                let (v, toks) = m.encode_batch(texts, r, max_len)?;
+                let len = black_box(v).len();
+                Ok((len, toks))
             }
         }
     }
@@ -414,7 +445,9 @@ fn run_case(
         }
         let (emb, toks) = model.embed(&texts, max_len, route, mrl_dim)?;
         check_tokens = toks;
-        debug_assert_eq!(t_sum, toks);
+        if !model.is_lowercase() {
+            debug_assert_eq!(t_sum, toks);
+        }
         black_box(emb);
     }
 
@@ -633,6 +666,16 @@ fn main() {
                 None => m.dim(),
             };
             (dim, Some(route_arg.unwrap_or_else(|| m.default_route())))
+        }
+        BenchModel::StaticSparse(m) => {
+            if dim_arg.is_some() {
+                eprintln!("erro: modelo static-sparse nao suporta --dim");
+                std::process::exit(2);
+            }
+            (
+                m.vocab_size(),
+                Some(route_arg.unwrap_or(DanRoute::Document)),
+            )
         }
     };
 

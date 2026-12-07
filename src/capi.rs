@@ -12,6 +12,7 @@ use crate::cpu::CpuInfo;
 use crate::model::{validate_mrl_dim, Device, Encoder};
 use crate::static_dan::{DanRoute, StaticDanModel};
 use crate::static_model::StaticModel;
+use crate::static_sparse::{SparseRoute, StaticSparseModel};
 use crate::tokenizer::Tokenizer;
 use crate::weights::DType;
 
@@ -41,6 +42,7 @@ pub const ATLANTICO_ROUTE_QUERY: u32 = 2;
 pub const ATLANTICO_MODE_ENCODER: u32 = 0;
 pub const ATLANTICO_MODE_STATIC: u32 = 1;
 pub const ATLANTICO_MODE_STATIC_DAN: u32 = 2;
+pub const ATLANTICO_MODE_STATIC_SPARSE: u32 = 3;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -65,6 +67,7 @@ enum LoadedModel {
     Encoder { tok: Tokenizer, enc: Encoder },
     Static(StaticModel),
     StaticDan(StaticDanModel),
+    StaticSparse(StaticSparseModel),
 }
 
 /// Handle opaco exposto pela C ABI (`atlantico_handle_t`).
@@ -234,6 +237,10 @@ pub unsafe extern "C" fn atlantico_load_ex(
                     StaticDanModel::load_with_threads(dir_path, n_threads)
                         .map(LoadedModel::StaticDan)
                 }
+                AtlanticoConfig::StaticSparse(_) => {
+                    StaticSparseModel::load_with_threads(dir_path, n_threads)
+                        .map(LoadedModel::StaticSparse)
+                }
             };
             return match loaded {
                 Ok(model) => Box::into_raw(Box::new(AtlanticoHandle {
@@ -304,6 +311,7 @@ pub unsafe extern "C" fn atlantico_model_mode(handle: *const AtlanticoHandle) ->
         LoadedModel::Encoder { .. } => ATLANTICO_MODE_ENCODER,
         LoadedModel::Static(_) => ATLANTICO_MODE_STATIC,
         LoadedModel::StaticDan(_) => ATLANTICO_MODE_STATIC_DAN,
+        LoadedModel::StaticSparse(_) => ATLANTICO_MODE_STATIC_SPARSE,
     }
 }
 
@@ -318,6 +326,7 @@ pub unsafe extern "C" fn atlantico_hidden_size(handle: *const AtlanticoHandle) -
         LoadedModel::Encoder { enc, .. } => enc.cfg.hidden_size as u32,
         LoadedModel::Static(m) => m.dim() as u32,
         LoadedModel::StaticDan(m) => m.dim() as u32,
+        LoadedModel::StaticSparse(m) => m.vocab_size() as u32,
     }
 }
 
@@ -332,6 +341,7 @@ pub unsafe extern "C" fn atlantico_max_seq_len(handle: *const AtlanticoHandle) -
         LoadedModel::Encoder { enc, .. } => enc.cfg.max_seq_len as u32,
         LoadedModel::Static(m) => m.max_seq_len() as u32,
         LoadedModel::StaticDan(m) => m.max_seq_len() as u32,
+        LoadedModel::StaticSparse(m) => m.max_seq_len() as u32,
     }
 }
 
@@ -344,7 +354,7 @@ pub unsafe extern "C" fn atlantico_has_rerank_head(handle: *const AtlanticoHandl
     }
     match &(*handle).model {
         LoadedModel::Encoder { enc, .. } => u32::from(enc.cfg.mode == ModelMode::Reranker),
-        LoadedModel::Static(_) | LoadedModel::StaticDan(_) => 0,
+        LoadedModel::Static(_) | LoadedModel::StaticDan(_) | LoadedModel::StaticSparse(_) => 0,
     }
 }
 
@@ -359,6 +369,7 @@ pub unsafe extern "C" fn atlantico_weight_bytes(handle: *const AtlanticoHandle) 
         LoadedModel::Encoder { enc, .. } => enc.weight_bytes() as u64,
         LoadedModel::Static(m) => m.weight_bytes() as u64,
         LoadedModel::StaticDan(m) => m.weight_bytes() as u64,
+        LoadedModel::StaticSparse(m) => m.weight_bytes() as u64,
     }
 }
 
@@ -484,6 +495,12 @@ pub unsafe extern "C" fn atlantico_embed_batch_routed(
                     }
                 }
             }
+            LoadedModel::StaticSparse(_) => {
+                return fail(
+                    ATLANTICO_ERR_INVALID_ARG,
+                    "modelo static-sparse requer atlantico_embed_sparse",
+                );
+            }
         };
 
         let need = match n_texts.checked_mul(dim) {
@@ -564,6 +581,7 @@ pub unsafe extern "C" fn atlantico_embed_batch_routed(
                     Err(e) => return fail(ATLANTICO_ERR_RUNTIME, &e),
                 }
             }
+            LoadedModel::StaticSparse(_) => unreachable!("validado antes"),
         };
 
         if !out_total_tokens.is_null() {
@@ -575,6 +593,92 @@ pub unsafe extern "C" fn atlantico_embed_batch_routed(
         fail(
             ATLANTICO_ERR_PANIC,
             "panic interno em atlantico_embed_batch_routed",
+        )
+    })
+}
+
+/// Gera embedding esparso canonico (`indices` ordenados + `values`) para um texto UTF-8.
+///
+/// Escreve sempre `*out_nnz = nnz`. Se `out_cap < nnz`, retorna `ATLANTICO_ERR_BUFFER_TOO_SMALL`
+/// sem escrever em `out_indices`/`out_values` (permite sondagem com `out_cap = 0` e ponteiros nulos).
+///
+/// # Safety
+/// `handle`, `text` e `out_nnz` devem ser ponteiros validos. Quando `out_cap > 0` e `nnz > 0`,
+/// `out_indices` e `out_values` devem apontar para buffers com pelo menos `out_cap` elementos.
+/// `out_total_tokens` pode ser nulo.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn atlantico_embed_sparse(
+    handle: *const AtlanticoHandle,
+    text: *const c_char,
+    route: u32,
+    max_len: u32,
+    out_indices: *mut u32,
+    out_values: *mut f32,
+    out_cap: usize,
+    out_nnz: *mut usize,
+    out_total_tokens: *mut u64,
+) -> i32 {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || text.is_null() || out_nnz.is_null() {
+            return fail(
+                ATLANTICO_ERR_NULL,
+                "ponteiro nulo em atlantico_embed_sparse",
+            );
+        }
+        let s = match read_c_str(text, "text") {
+            Ok(s) => s,
+            Err((code, msg)) => return fail(code, &msg),
+        };
+        let sp_route = match route {
+            ATLANTICO_ROUTE_DEFAULT | ATLANTICO_ROUTE_DOCUMENT => SparseRoute::Document,
+            ATLANTICO_ROUTE_QUERY => SparseRoute::Query,
+            other => {
+                return fail(
+                    ATLANTICO_ERR_INVALID_ARG,
+                    &format!("route invalida: {other} (esperado 0=DEFAULT, 1=DOCUMENT, 2=QUERY)"),
+                )
+            }
+        };
+        let h = &*handle;
+        let LoadedModel::StaticSparse(m) = &h.model else {
+            return fail(
+                ATLANTICO_ERR_INVALID_ARG,
+                "atlantico_embed_sparse suportado apenas em modelos static-sparse",
+            );
+        };
+        let (vec, toks) = match m.encode_one(s, sp_route, max_len as usize) {
+            Ok(v) => v,
+            Err(e) => return fail(ATLANTICO_ERR_RUNTIME, &e),
+        };
+        let nnz = vec.nnz();
+        *out_nnz = nnz;
+        if !out_total_tokens.is_null() {
+            *out_total_tokens = toks as u64;
+        }
+        if out_cap < nnz {
+            return fail(
+                ATLANTICO_ERR_BUFFER_TOO_SMALL,
+                &format!("out_cap={out_cap} insuficiente (necessario {nnz})"),
+            );
+        }
+        if nnz > 0 {
+            if out_indices.is_null() || out_values.is_null() {
+                return fail(
+                    ATLANTICO_ERR_NULL,
+                    "out_indices/out_values nulos com nnz > 0",
+                );
+            }
+            std::slice::from_raw_parts_mut(out_indices, nnz).copy_from_slice(&vec.indices);
+            std::slice::from_raw_parts_mut(out_values, nnz).copy_from_slice(&vec.values);
+        }
+        ATLANTICO_OK
+    }));
+    res.unwrap_or_else(|_| {
+        fail(
+            ATLANTICO_ERR_PANIC,
+            "panic interno em atlantico_embed_sparse",
         )
     })
 }
@@ -897,6 +1001,96 @@ mod tests {
                         0,
                         qry_mrl.as_mut_ptr(),
                         qry_mrl.len(),
+                        std::ptr::null_mut()
+                    ),
+                    ATLANTICO_ERR_INVALID_ARG
+                );
+                atlantico_free(h);
+            }
+        }
+
+        let sp_dir = root.join("../dist/sardinha-1-sparse");
+        if sp_dir.join("atlantico.json").exists() {
+            unsafe {
+                let cdir = CString::new(sp_dir.to_str().unwrap()).unwrap();
+                let h = atlantico_load(cdir.as_ptr(), ATLANTICO_DTYPE_F32, 2);
+                assert!(!h.is_null(), "falha ao carregar sardinha-1-sparse");
+                assert_eq!(atlantico_model_mode(h), ATLANTICO_MODE_STATIC_SPARSE);
+                assert_eq!(atlantico_hidden_size(h), 32_768);
+                assert_eq!(atlantico_max_seq_len(h), 2048);
+                assert_eq!(atlantico_has_rerank_head(h), 0);
+                assert!(atlantico_weight_bytes(h) > 0);
+
+                // Sonda com out_cap=0 retorna BUFFER_TOO_SMALL e preenche nnz real
+                let mut nnz = 0usize;
+                let mut toks = 0u64;
+                assert_eq!(
+                    atlantico_embed_sparse(
+                        h,
+                        t1.as_ptr(),
+                        ATLANTICO_ROUTE_DOCUMENT,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut nnz,
+                        &mut toks
+                    ),
+                    ATLANTICO_ERR_BUFFER_TOO_SMALL
+                );
+                assert!(nnz > 0 && toks > 0);
+
+                let mut idx = vec![0u32; nnz];
+                let mut val = vec![0.0f32; nnz];
+                let mut nnz2 = 0usize;
+                assert_eq!(
+                    atlantico_embed_sparse(
+                        h,
+                        t1.as_ptr(),
+                        ATLANTICO_ROUTE_DOCUMENT,
+                        0,
+                        idx.as_mut_ptr(),
+                        val.as_mut_ptr(),
+                        nnz,
+                        &mut nnz2,
+                        std::ptr::null_mut()
+                    ),
+                    ATLANTICO_OK
+                );
+                assert_eq!(nnz2, nnz);
+                assert!(idx.windows(2).all(|w| w[0] < w[1]));
+                assert!(val.iter().all(|&v| v.is_finite() && v > 0.0));
+
+                // Query route e rejeicao em embed denso
+                let mut q_idx = vec![0u32; 64];
+                let mut q_val = vec![0.0f32; 64];
+                let mut q_nnz = 0usize;
+                assert_eq!(
+                    atlantico_embed_sparse(
+                        h,
+                        t2.as_ptr(),
+                        ATLANTICO_ROUTE_QUERY,
+                        0,
+                        q_idx.as_mut_ptr(),
+                        q_val.as_mut_ptr(),
+                        q_idx.len(),
+                        &mut q_nnz,
+                        std::ptr::null_mut()
+                    ),
+                    ATLANTICO_OK
+                );
+                assert!(q_nnz > 0);
+
+                let mut dummy = [0.0f32; 16];
+                assert_eq!(
+                    atlantico_embed_batch(
+                        h,
+                        ptrs.as_ptr(),
+                        1,
+                        0,
+                        0,
+                        dummy.as_mut_ptr(),
+                        dummy.len(),
                         std::ptr::null_mut()
                     ),
                     ATLANTICO_ERR_INVALID_ARG

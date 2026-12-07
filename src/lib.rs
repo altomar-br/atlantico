@@ -11,6 +11,7 @@ pub mod pretok;
 pub mod server;
 pub mod static_dan;
 pub mod static_model;
+pub mod static_sparse;
 pub mod tokenizer;
 pub mod unicode_tables;
 pub mod vulkan;

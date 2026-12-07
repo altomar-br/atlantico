@@ -55,6 +55,7 @@ MODE_NAMES: dict[int, str] = {
     0: "encoder",
     1: "static",
     2: "static-dan",
+    3: "static-sparse",
 }
 
 
@@ -166,6 +167,19 @@ def _bind_library(path: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.atlantico_embed_batch_routed.restype = ctypes.c_int32
+
+    lib.atlantico_embed_sparse.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.atlantico_embed_sparse.restype = ctypes.c_int32
 
     lib.atlantico_rerank.argtypes = [
         ctypes.c_void_p,
@@ -379,6 +393,76 @@ class AtlanticoModel:
         result = self.embed([text], route=route, dimensions=dimensions, max_len=max_len)
         assert isinstance(result, list)
         return result[0]
+
+    def embed_sparse(
+        self,
+        text: str,
+        *,
+        route: str | None = None,
+        max_len: int = 0,
+        return_tokens: bool = False,
+    ) -> tuple[list[int], list[float]] | tuple[list[int], list[float], int]:
+        """Gera embedding esparso canonico `(indices, values)` para modelos `static-sparse`."""
+        handle = self._require_handle()
+        if max_len < 0:
+            raise AtlanticoError("max_len deve ser >= 0", ATLANTICO_ERR_INVALID_ARG)
+        if route is None:
+            route_code = 0
+        else:
+            rkey = route.strip().lower()
+            if rkey not in ROUTE_MAP:
+                valid = ", ".join(sorted(ROUTE_MAP))
+                raise AtlanticoError(
+                    f"route invalida `{route}` (validas: {valid})", ATLANTICO_ERR_INVALID_ARG
+                )
+            route_code = ROUTE_MAP[rkey]
+
+        c_text = text.encode("utf-8")
+        out_nnz = ctypes.c_size_t(0)
+        total_tokens = ctypes.c_uint64(0)
+        cap = 512
+        idx_buf = (ctypes.c_uint32 * cap)()
+        val_buf = (ctypes.c_float * cap)()
+
+        rc = int(
+            self._lib.atlantico_embed_sparse(
+                ctypes.c_void_p(handle),
+                c_text,
+                ctypes.c_uint32(route_code),
+                ctypes.c_uint32(max_len),
+                idx_buf,
+                val_buf,
+                cap,
+                ctypes.byref(out_nnz),
+                ctypes.byref(total_tokens),
+            )
+        )
+        if rc == ATLANTICO_ERR_BUFFER_TOO_SMALL:
+            cap = int(out_nnz.value)
+            idx_buf = (ctypes.c_uint32 * cap)()
+            val_buf = (ctypes.c_float * cap)()
+            rc = int(
+                self._lib.atlantico_embed_sparse(
+                    ctypes.c_void_p(handle),
+                    c_text,
+                    ctypes.c_uint32(route_code),
+                    ctypes.c_uint32(max_len),
+                    idx_buf,
+                    val_buf,
+                    cap,
+                    ctypes.byref(out_nnz),
+                    ctypes.byref(total_tokens),
+                )
+            )
+        if rc != ATLANTICO_OK:
+            raise AtlanticoError(_last_error(self._lib) or f"erro C ABI {rc}", rc)
+
+        n = int(out_nnz.value)
+        indices = [int(idx_buf[i]) for i in range(n)]
+        values = [float(val_buf[i]) for i in range(n)]
+        if return_tokens:
+            return indices, values, int(total_tokens.value)
+        return indices, values
 
     def rerank_scores(
         self,

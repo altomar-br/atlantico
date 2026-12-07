@@ -49,6 +49,7 @@ class TestAtlanticoPythonStatic(unittest.TestCase):
         self.assertEqual(MODE_NAMES[0], "encoder")
         self.assertEqual(MODE_NAMES[1], "static")
         self.assertEqual(MODE_NAMES[2], "static-dan")
+        self.assertEqual(MODE_NAMES[3], "static-sparse")
         self.assertEqual(ROUTE_MAP["document"], 1)
         self.assertEqual(ROUTE_MAP["query"], 2)
 
@@ -149,6 +150,34 @@ class TestAtlanticoPythonStatic(unittest.TestCase):
                 m.embed(texts[:1], dimensions=128)
             with self.assertRaises(AtlanticoError):
                 m.rerank_scores("query", texts[:2])
+
+    def test_sardinha_static_sparse_sdk(self) -> None:
+        model_dir = CRATE_ROOT / "../dist/sardinha-1-sparse"
+        if not (model_dir / "atlantico.json").is_file():
+            self.skipTest(f"{model_dir} ausente")
+
+        fixture = CRATE_ROOT / "tests/data/static_sparse_parity.jsonl"
+        cases = [json.loads(line) for line in fixture.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        with AtlanticoModel(model_dir, threads=2) as m:
+            self.assertEqual(m.mode, "static-sparse")
+            self.assertEqual(m.hidden_size, 32768)
+            self.assertEqual(m.max_seq_len, 2048)
+            self.assertFalse(m.has_rerank_head)
+            self.assertGreater(m.weight_bytes, 0)
+
+            for case in cases:
+                d_idx, d_val = m.embed_sparse(case["text"], route="document")
+                q_idx, q_val = m.embed_sparse(case["text"], route="query")
+                self.assertEqual(d_idx, case["doc_indices"])
+                self.assertEqual(q_idx, case["qry_indices"])
+                for a, b in zip(d_val, case["doc_values"]):
+                    self.assertLess(abs(a - b), 1e-5)
+                for a, b in zip(q_val, case["qry_values"]):
+                    self.assertLess(abs(a - b), 1e-5)
+
+            with self.assertRaises(AtlanticoError):
+                m.embed(["teste"])
 
 
 if __name__ == "__main__":
