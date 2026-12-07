@@ -5,7 +5,7 @@ Runtime nativo do altomar para inferência local de busca esparsa e embeddings e
 ## Modelos da Onda 1
 
 - **Amboré-1 (`static-sparse-v1`, `altomar-br/ambore-1`):** recuperação esparsa estática PT-BR sem IDF nem stemmer externo, matriz CSR `32.768 × 32.768` (`136.062` entradas não nulas), `1,35 MB` (`1,29 MiB`) em disco, contexto até `2.048` tokens, rotas `document` e `query`. Marca `0,5397` nDCG@10 nas 6 tarefas de Retrieval do MTEB-BR (superando `BM25-PT` com `0,5376` em 4/6 tarefas).
-- **Pititinga-1 (`static-embedding-v1`, `altomar-br/pititinga-1`):** embeddings estáticos densos PT-BR, `12,6M` parâmetros, `384d`, contexto até `8.192` tokens, quantização `int4` (`6,42 MB`), `int8` (`12,71 MB`) e `F32` (`50,3 MB`). Combinado ao `Amboré-1` por RRF, forma um pacote híbrido abaixo de `7,5 MB` em disco.
+- **Pititinga-1 (`static-embedding-v1`, `altomar-br/pititinga-1`):** embeddings estáticos densos PT-BR, `12,6M` parâmetros, `384d`, contexto até `8.192` tokens, quantização `int4` (`6,42 MB`), `int8` (`12,71 MB`) e `F32` (`50,3 MB`). Combinado ao `Amboré-1` por RRF (`50/50`, `7,77 MB` totais em disco), eleva o Retrieval do `Pititinga-1 int4` em `+3,91` pontos nas 6 tarefas do MTEB-BR (`0,4938 -> 0,5329`, sem regressão).
 - **Tokenizadores nativos PT-BR:** `altomar-br/sururu-ptbr-32k` e `altomar-br/aratu-ptbr-49k`.
 - Todos os artefatos públicos ficam em https://huggingface.co/altomar-br sob licença Apache 2.0.
 
