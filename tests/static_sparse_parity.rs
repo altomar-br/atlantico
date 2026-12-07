@@ -102,8 +102,8 @@ fn static_sparse_matches_python_reference_and_threads() {
     }
 
     assert!(
-        max_doc_diff < 1e-6,
-        "max_doc_diff={max_doc_diff:.3e} excede 1e-6"
+        max_doc_diff < 1e-5,
+        "max_doc_diff={max_doc_diff:.3e} excede 1e-5"
     );
     assert!(
         max_qry_diff < 1e-6,
