@@ -91,27 +91,6 @@ Notas para binários pré-compilados de release:
 - **macOS:** sem assinatura Apple Developer, libere a quarentena após baixar com `xattr -dr com.apple.quarantine ./atlantico ./libatlantico.dylib`.
 - **Linux `x86_64`:** compilado em Ubuntu 22.04 (`glibc >= 2.35`, compatível com Ubuntu 22.04+, Debian 12+ e RHEL 9+). CPUs sem `AVX2`/`FMA` caem automaticamente para o caminho escalar.
 
-## Testes e benchmark
-
-```bash
-# Testes unitarios e integracoes
-cargo test --lib
-cargo test --test static_tokenizer --test static_parity --test static_sparse_parity
-
-# Smoke C11 da C ABI (macOS/Linux; em Windows MSVC use cl /std:c11 /utf-8 /W4 /WX)
-cargo build --release --lib
-cc -std=c11 -Wall -Wextra -Werror -I include tests/capi_c_smoke.c \
-  -L target/release -latlantico -Wl,-rpath,@loader_path -lm -o target/release/capi_c_smoke
-./target/release/capi_c_smoke
-
-# SDK Python ctypes e demo
-python3 -m unittest -v python/test_static.py
-
-# Benchmark modular static (perfis a, b, c ou all)
-cargo run --release --example bench_static -- --model /caminho/para/ambore-1 --profile all --threads 4
-cargo run --release --example bench_static -- --model /caminho/para/pititinga-1 --profile all --threads 4
-```
-
 ## Licença e atribuição
 
 Distribuído sob licença **Apache 2.0**. Texto integral em `LICENSE-RUNTIME`; avisos de terceiros em `NOTICE` e `licenses/`.
