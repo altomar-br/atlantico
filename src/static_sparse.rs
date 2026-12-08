@@ -7,8 +7,7 @@
 //!              -> u = p^pool_exp / max(L, 1)^len_exp -> w = u*(k1+1)/(u+k1).
 //! - Query:     Sururu-32k -> bag(q) -> q_j = sqrt(tf_q(j)) * diag[j]^norm_coef.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -16,8 +15,8 @@ use std::sync::Mutex;
 use crate::config::StaticSparseConfig;
 use crate::cpu::{CpuInfo, ThreadPool};
 use crate::static_model::{
-    open_safetensors, read_f32_tensor, DedupScratch, TensorEntry, PARALLEL_MIN_BYTES,
-    PARALLEL_MIN_DOCS,
+    open_safetensors, open_safetensors_reader, read_f32_tensor, DedupScratch, TensorEntry,
+    PARALLEL_MIN_BYTES, PARALLEL_MIN_DOCS,
 };
 use crate::tokenizer::{Tokenizer, TokenizerKind};
 
@@ -126,24 +125,39 @@ impl StaticSparseModel {
         )?;
         let tokenizer =
             Tokenizer::from_file_kind(&dir.join("tokenizer.json"), TokenizerKind::Static32k)?;
-        if tokenizer.vocab_real() != cfg.vocab_size {
-            return Err(format!(
-                "atlantico.json: vocab_size {} diverge do tokenizer {}",
-                cfg.vocab_size,
-                tokenizer.vocab_real()
-            ));
-        }
-        if tokenizer.pad_id() != Some(cfg.pad_id as u32) {
-            return Err(format!(
-                "atlantico.json: pad_id {} diverge do tokenizer {:?}",
-                cfg.pad_id,
-                tokenizer.pad_id()
-            ));
-        }
-
+        validate_sparse_tokenizer(&cfg, &tokenizer)?;
         let (indptr, indices, data, diag) =
             read_csr(&dir.join("model.safetensors"), cfg.vocab_size)?;
+        Ok(Self::finish_build(
+            cfg, tokenizer, indptr, indices, data, diag, threads,
+        ))
+    }
 
+    /// Carrega o modelo esparso diretamente de buffers em memoria (usado por WASM e testes).
+    pub fn from_bytes(
+        cfg_json: &str,
+        tok_json: &str,
+        safetensors_bytes: &[u8],
+        threads: usize,
+    ) -> Result<Self, String> {
+        let cfg = StaticSparseConfig::from_json(cfg_json)?;
+        let tokenizer = Tokenizer::from_json_kind(tok_json, TokenizerKind::Static32k)?;
+        validate_sparse_tokenizer(&cfg, &tokenizer)?;
+        let (indptr, indices, data, diag) = read_csr_bytes(safetensors_bytes, cfg.vocab_size)?;
+        Ok(Self::finish_build(
+            cfg, tokenizer, indptr, indices, data, diag, threads,
+        ))
+    }
+
+    fn finish_build(
+        cfg: StaticSparseConfig,
+        tokenizer: Tokenizer,
+        indptr: Vec<u32>,
+        indices: Vec<u32>,
+        data: Vec<f32>,
+        diag: Vec<f32>,
+        threads: usize,
+    ) -> Self {
         let query_weights: Vec<f32> = diag
             .iter()
             .map(|&d| {
@@ -165,7 +179,7 @@ impl StaticSparseModel {
             .map(|_| Mutex::new(SparseScratch::new(cfg.vocab_size)))
             .collect();
 
-        Ok(Self {
+        Self {
             cfg,
             tokenizer,
             indptr,
@@ -175,7 +189,7 @@ impl StaticSparseModel {
             query_weights,
             pool,
             scratches,
-        })
+        }
     }
 
     pub fn config(&self) -> &StaticSparseConfig {
@@ -426,6 +440,27 @@ impl StaticSparseModel {
     }
 }
 
+fn validate_sparse_tokenizer(
+    cfg: &StaticSparseConfig,
+    tokenizer: &Tokenizer,
+) -> Result<(), String> {
+    if tokenizer.vocab_real() != cfg.vocab_size {
+        return Err(format!(
+            "atlantico.json: vocab_size {} diverge do tokenizer {}",
+            cfg.vocab_size,
+            tokenizer.vocab_real()
+        ));
+    }
+    if tokenizer.pad_id() != Some(cfg.pad_id as u32) {
+        return Err(format!(
+            "atlantico.json: pad_id {} diverge do tokenizer {:?}",
+            cfg.pad_id,
+            tokenizer.pad_id()
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_cap(max_len: usize, model_max: usize) -> Result<usize, String> {
     let cap = if max_len == 0 {
         model_max
@@ -438,8 +473,8 @@ fn resolve_cap(max_len: usize, model_max: usize) -> Result<usize, String> {
     Ok(cap)
 }
 
-fn read_i64_tensor(
-    file: &mut File,
+fn read_i64_tensor<R: Read + Seek>(
+    reader: &mut R,
     data_start: usize,
     entry: &TensorEntry,
     expected_elems: usize,
@@ -451,13 +486,14 @@ fn read_i64_tensor(
     if entry.b - entry.a != expected_bytes {
         return Err(format!("{label}: bytes incoerentes com shape"));
     }
-    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+    reader
+        .seek(SeekFrom::Start((data_start + entry.a) as u64))
         .map_err(|e| format!("{label}: {e}"))?;
     let mut out = vec![0i64; expected_elems];
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = i64::from_le_bytes(v.to_ne_bytes());
@@ -465,8 +501,8 @@ fn read_i64_tensor(
     Ok(out)
 }
 
-fn read_i32_tensor(
-    file: &mut File,
+fn read_i32_tensor<R: Read + Seek>(
+    reader: &mut R,
     data_start: usize,
     entry: &TensorEntry,
     expected_elems: usize,
@@ -478,13 +514,14 @@ fn read_i32_tensor(
     if entry.b - entry.a != expected_bytes {
         return Err(format!("{label}: bytes incoerentes com shape"));
     }
-    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+    reader
+        .seek(SeekFrom::Start((data_start + entry.a) as u64))
         .map_err(|e| format!("{label}: {e}"))?;
     let mut out = vec![0i32; expected_elems];
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = i32::from_le_bytes(v.to_ne_bytes());
@@ -497,7 +534,27 @@ fn read_csr(
     path: &Path,
     vocab_size: usize,
 ) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
-    let (mut file, data_start, map) = open_safetensors(path)?;
+    let (file, data_start, map) = open_safetensors(path)?;
+    read_csr_opened(file, data_start, map, vocab_size)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_csr_bytes(
+    bytes: &[u8],
+    vocab_size: usize,
+) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
+    let (cursor, data_start, map) =
+        open_safetensors_reader(Cursor::new(bytes), bytes.len(), "safetensors")?;
+    read_csr_opened(cursor, data_start, map, vocab_size)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_csr_opened<R: Read + Seek>(
+    mut reader: R,
+    data_start: usize,
+    map: std::collections::HashMap<String, TensorEntry>,
+    vocab_size: usize,
+) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
     let ep = map
         .get("embeddings.indptr")
         .ok_or("model.safetensors: tensor `embeddings.indptr` ausente")?;
@@ -530,9 +587,9 @@ fn read_csr(
         ));
     }
 
-    let raw_indptr = read_i64_tensor(&mut file, data_start, ep, vocab_size + 1, "indptr")?;
-    let raw_indices = read_i32_tensor(&mut file, data_start, ei, nnz, "indices")?;
-    let data = read_f32_tensor(&mut file, data_start, ed, nnz, "data")?;
+    let raw_indptr = read_i64_tensor(&mut reader, data_start, ep, vocab_size + 1, "indptr")?;
+    let raw_indices = read_i32_tensor(&mut reader, data_start, ei, nnz, "indices")?;
+    let data = read_f32_tensor(&mut reader, data_start, ed, nnz, "data")?;
 
     if raw_indptr[0] != 0 {
         return Err(format!(
@@ -721,5 +778,28 @@ mod tests {
         let s0 = dot_sparse(&q_tcu, &v1[0]);
         let s2 = dot_sparse(&q_tcu, &v1[2]);
         assert!(s0 > s2 && s0 > 0.0, "esperado s0 ({s0}) > s2 ({s2})");
+
+        let cfg_src = std::fs::read_to_string(dir.join("atlantico.json")).unwrap();
+        let tok_src = std::fs::read_to_string(dir.join("tokenizer.json")).unwrap();
+        let st_bytes = std::fs::read(dir.join("model.safetensors")).unwrap();
+        let mem = StaticSparseModel::from_bytes(&cfg_src, &tok_src, &st_bytes, 1).unwrap();
+        assert_eq!(mem.encode_batch(&docs, SparseRoute::Document, 0).unwrap(), (v1, t1));
+        assert_eq!(
+            mem.encode_one("licitação dispensa TCU", SparseRoute::Query, 0)
+                .unwrap()
+                .0,
+            q_tcu
+        );
+    }
+
+    #[test]
+    fn read_csr_bytes_matches_disk() {
+        let dir = std::env::temp_dir().join(format!("atlantico_csr_mem_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.safetensors");
+        write_test_safetensors(&p, &[0, 2, 2, 3, 4], &[0, 2, 2, 3], &[0.5, 0.2, 1.5, 0.8], 4);
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(read_csr(&p, 4).unwrap(), read_csr_bytes(&bytes, 4).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

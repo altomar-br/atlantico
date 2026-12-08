@@ -72,6 +72,7 @@ impl TokenizerKind {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const EMBEDDED_JSON: &str = include_str!("../assets/aratu-49k-tokenizer.json");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,6 +499,7 @@ fn is_guaranteed_nfc(s: &str) -> bool {
 
 impl Tokenizer {
     /// Tokenizer embutido no binario (copia exata de `assets/aratu-49k-tokenizer.json`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn embedded() -> Result<Self, String> {
         Self::from_json_kind(EMBEDDED_JSON, TokenizerKind::Encoder49k)
     }

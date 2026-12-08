@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use crate::config::StaticConfig;
 use crate::cpu::{CpuInfo, ThreadPool};
 use crate::json::{self, Value};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ops;
 use crate::tokenizer::{Tokenizer, TokenizerKind};
 
@@ -74,36 +75,63 @@ impl StaticModel {
         )?;
         let tokenizer =
             Tokenizer::from_file_kind(&dir.join("tokenizer.json"), TokenizerKind::Static32k)?;
-        if tokenizer.vocab_real() != cfg.vocab_size {
-            return Err(format!(
-                "atlantico.json: vocab_size {} diverge do tokenizer {}",
-                cfg.vocab_size,
-                tokenizer.vocab_real()
-            ));
-        }
-        if tokenizer.pad_id() != Some(cfg.pad_id as u32) {
-            return Err(format!(
-                "atlantico.json: pad_id {} diverge do tokenizer {:?}",
-                cfg.pad_id,
-                tokenizer.pad_id()
-            ));
-        }
-        let weights = match cfg.weights_format.as_str() {
-            "f32" => StaticWeights::F32(read_f32(&dir.join("model.safetensors"), &cfg)?),
-            "int8" => {
-                let (q, scales) = read_int8(&dir.join("model_int8.safetensors"), &cfg)?;
-                StaticWeights::I8 { q, scales }
-            }
-            "int4" => {
-                let (q, scales) = read_int4(&dir.join("model_int4.safetensors"), &cfg)?;
-                StaticWeights::I4 { q, scales }
-            }
-            "int2" => {
-                let (q, codebooks) = read_int2(&dir.join("model_int2.safetensors"), &cfg)?;
-                StaticWeights::I2 { q, codebooks }
-            }
+        validate_static_tokenizer(&cfg, &tokenizer)?;
+        let weights_file = match cfg.weights_format.as_str() {
+            "f32" => "model.safetensors",
+            "int8" => "model_int8.safetensors",
+            "int4" => "model_int4.safetensors",
+            "int2" => "model_int2.safetensors",
             other => return Err(format!("atlantico.json: weights_format `{other}` invalido")),
         };
+        let weights_path = dir.join(weights_file);
+        let (file, file_len) = open_file_with_len(&weights_path)?;
+        let weights = read_weights_reader(file, file_len, &weights_path.display().to_string(), &cfg)?;
+        Ok(Self::finish_build(cfg, tokenizer, weights, threads))
+    }
+
+    /// Carrega o modelo diretamente de buffers em memoria (usado por WASM e testes).
+    pub fn from_bytes(
+        cfg_json: &str,
+        tok_json: &str,
+        weights_bytes: &[u8],
+        threads: usize,
+    ) -> Result<Self, String> {
+        Self::from_bytes_with_format(cfg_json, tok_json, weights_bytes, None, threads)
+    }
+
+    /// Carrega o modelo de memoria permitindo sobrescrever `weights_format` (ex.: `int4` sobre
+    /// um `atlantico.json` cujo padrao seja `int8`).
+    pub fn from_bytes_with_format(
+        cfg_json: &str,
+        tok_json: &str,
+        weights_bytes: &[u8],
+        format_override: Option<&str>,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let mut cfg = StaticConfig::from_json(cfg_json)?;
+        if let Some(fmt) = format_override {
+            if !fmt.is_empty() {
+                cfg.weights_format = fmt.to_string();
+                cfg.validate()?;
+            }
+        }
+        let tokenizer = Tokenizer::from_json_kind(tok_json, TokenizerKind::Static32k)?;
+        validate_static_tokenizer(&cfg, &tokenizer)?;
+        let weights = read_weights_reader(
+            Cursor::new(weights_bytes),
+            weights_bytes.len(),
+            "safetensors",
+            &cfg,
+        )?;
+        Ok(Self::finish_build(cfg, tokenizer, weights, threads))
+    }
+
+    fn finish_build(
+        cfg: StaticConfig,
+        tokenizer: Tokenizer,
+        weights: StaticWeights,
+        threads: usize,
+    ) -> Self {
         let n_threads = if threads == 0 {
             CpuInfo::detect().threads
         } else {
@@ -113,13 +141,13 @@ impl StaticModel {
         let scratches = (0..pool.num_threads())
             .map(|_| Mutex::new(WorkerScratch::new()))
             .collect();
-        Ok(Self {
+        Self {
             cfg,
             tokenizer,
             weights,
             pool,
             scratches,
-        })
+        }
     }
 
     pub fn num_threads(&self) -> usize {
@@ -273,6 +301,35 @@ impl StaticModel {
     }
 }
 
+fn validate_static_tokenizer(cfg: &StaticConfig, tokenizer: &Tokenizer) -> Result<(), String> {
+    if tokenizer.vocab_real() != cfg.vocab_size {
+        return Err(format!(
+            "atlantico.json: vocab_size {} diverge do tokenizer {}",
+            cfg.vocab_size,
+            tokenizer.vocab_real()
+        ));
+    }
+    if tokenizer.pad_id() != Some(cfg.pad_id as u32) {
+        return Err(format!(
+            "atlantico.json: pad_id {} diverge do tokenizer {:?}",
+            cfg.pad_id,
+            tokenizer.pad_id()
+        ));
+    }
+    Ok(())
+}
+
+fn open_file_with_len(path: &Path) -> Result<(File, usize), String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = usize::try_from(
+        file.metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len(),
+    )
+    .map_err(|_| "safetensors: arquivo grande demais")?;
+    Ok((file, file_len))
+}
+
 pub(crate) struct TensorEntry {
     pub(crate) dtype: String,
     pub(crate) shape: Vec<usize>,
@@ -282,23 +339,19 @@ pub(crate) struct TensorEntry {
 
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
-/// Abre o `.safetensors`, le e valida apenas o cabecalho JSON (sem carregar os pesos em um buffer extra).
-pub(crate) fn open_safetensors(
-    path: &Path,
-) -> Result<(File, usize, HashMap<String, TensorEntry>), String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_len = usize::try_from(
-        file.metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .len(),
-    )
-    .map_err(|_| "safetensors: arquivo grande demais")?;
-    if file_len < 8 {
+/// Le e valida apenas o cabecalho JSON de um stream `.safetensors` (arquivo ou `Cursor<&[u8]>`).
+pub(crate) fn open_safetensors_reader<R: Read + Seek>(
+    mut reader: R,
+    total_len: usize,
+    label: &str,
+) -> Result<(R, usize, HashMap<String, TensorEntry>), String> {
+    if total_len < 8 {
         return Err("safetensors: arquivo truncado".into());
     }
     let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("{label}: {e}"))?;
     let hlen = usize::try_from(u64::from_le_bytes(len_buf))
         .map_err(|_| "safetensors: cabecalho grande demais")?;
     if hlen > MAX_HEADER_BYTES {
@@ -306,17 +359,18 @@ pub(crate) fn open_safetensors(
     }
     let data_start = 8usize
         .checked_add(hlen)
-        .filter(|&end| end <= file_len)
+        .filter(|&end| end <= total_len)
         .ok_or("safetensors: cabecalho excede o arquivo")?;
     let mut hbuf = vec![0u8; hlen];
-    file.read_exact(&mut hbuf)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reader
+        .read_exact(&mut hbuf)
+        .map_err(|e| format!("{label}: {e}"))?;
     let header =
         json::parse(std::str::from_utf8(&hbuf).map_err(|_| "safetensors: cabecalho nao e UTF-8")?)?;
     let entries = header
         .as_object()
         .ok_or("safetensors: cabecalho nao e objeto")?;
-    let data_len = file_len - data_start;
+    let data_len = total_len - data_start;
     let mut map = HashMap::new();
     let mut spans = Vec::new();
     for (name, t) in entries {
@@ -377,11 +431,19 @@ pub(crate) fn open_safetensors(
             "safetensors: dados nao contiguos (lacuna, sobreposicao ou bytes sobrando)".into(),
         );
     }
-    Ok((file, data_start, map))
+    Ok((reader, data_start, map))
 }
 
-pub(crate) fn read_u8_tensor(
-    file: &mut File,
+/// Abre o `.safetensors`, le e valida apenas o cabecalho JSON (sem carregar os pesos em um buffer extra).
+pub(crate) fn open_safetensors(
+    path: &Path,
+) -> Result<(File, usize, HashMap<String, TensorEntry>), String> {
+    let (file, file_len) = open_file_with_len(path)?;
+    open_safetensors_reader(file, file_len, &path.display().to_string())
+}
+
+pub(crate) fn read_u8_tensor<R: Read + Seek>(
+    reader: &mut R,
     data_start: usize,
     entry: &TensorEntry,
     expected_bytes: usize,
@@ -390,10 +452,12 @@ pub(crate) fn read_u8_tensor(
     if entry.b - entry.a != expected_bytes {
         return Err(format!("{label}: bytes incoerentes com shape"));
     }
-    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+    reader
+        .seek(SeekFrom::Start((data_start + entry.a) as u64))
         .map_err(|e| format!("{label}: {e}"))?;
     let mut buf = vec![0u8; expected_bytes];
-    file.read_exact(&mut buf)
+    reader
+        .read_exact(&mut buf)
         .map_err(|e| format!("{label}: {e}"))?;
     Ok(buf)
 }
@@ -406,8 +470,9 @@ pub(crate) fn vec_u8_to_i8(v: Vec<u8>) -> Vec<i8> {
     unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut i8, v.len(), v.capacity()) }
 }
 
-pub(crate) fn read_u16_tensor(
-    file: &mut File,
+#[allow(dead_code)]
+pub(crate) fn read_u16_tensor<R: Read + Seek>(
+    reader: &mut R,
     data_start: usize,
     entry: &TensorEntry,
     expected_elems: usize,
@@ -419,13 +484,14 @@ pub(crate) fn read_u16_tensor(
     if entry.b - entry.a != expected_bytes {
         return Err(format!("{label}: bytes incoerentes com shape"));
     }
-    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+    reader
+        .seek(SeekFrom::Start((data_start + entry.a) as u64))
         .map_err(|e| format!("{label}: {e}"))?;
     let mut out = vec![0u16; expected_elems];
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = u16::from_le_bytes(v.to_ne_bytes());
@@ -433,8 +499,8 @@ pub(crate) fn read_u16_tensor(
     Ok(out)
 }
 
-pub(crate) fn read_f32_tensor(
-    file: &mut File,
+pub(crate) fn read_f32_tensor<R: Read + Seek>(
+    reader: &mut R,
     data_start: usize,
     entry: &TensorEntry,
     expected_elems: usize,
@@ -446,14 +512,15 @@ pub(crate) fn read_f32_tensor(
     if entry.b - entry.a != expected_bytes {
         return Err(format!("{label}: bytes incoerentes com shape"));
     }
-    file.seek(SeekFrom::Start((data_start + entry.a) as u64))
+    reader
+        .seek(SeekFrom::Start((data_start + entry.a) as u64))
         .map_err(|e| format!("{label}: {e}"))?;
     let mut out = vec![0f32; expected_elems];
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos;
     // todos os valores lidos sao validados contra NaN/Inf pelos chamadores.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    file.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = f32::from_le_bytes(v.to_ne_bytes());
@@ -461,8 +528,39 @@ pub(crate) fn read_f32_tensor(
     Ok(out)
 }
 
-fn read_f32(path: &Path, cfg: &StaticConfig) -> Result<Vec<f32>, String> {
-    let (mut file, data_start, map) = open_safetensors(path)?;
+fn read_weights_reader<R: Read + Seek>(
+    reader: R,
+    total_len: usize,
+    label: &str,
+    cfg: &StaticConfig,
+) -> Result<StaticWeights, String> {
+    match cfg.weights_format.as_str() {
+        "f32" => Ok(StaticWeights::F32(read_f32_reader(
+            reader, total_len, label, cfg,
+        )?)),
+        "int8" => {
+            let (q, scales) = read_int8_reader(reader, total_len, label, cfg)?;
+            Ok(StaticWeights::I8 { q, scales })
+        }
+        "int4" => {
+            let (q, scales) = read_int4_reader(reader, total_len, label, cfg)?;
+            Ok(StaticWeights::I4 { q, scales })
+        }
+        "int2" => {
+            let (q, codebooks) = read_int2_reader(reader, total_len, label, cfg)?;
+            Ok(StaticWeights::I2 { q, codebooks })
+        }
+        other => Err(format!("atlantico.json: weights_format `{other}` invalido")),
+    }
+}
+
+fn read_f32_reader<R: Read + Seek>(
+    reader: R,
+    total_len: usize,
+    label: &str,
+    cfg: &StaticConfig,
+) -> Result<Vec<f32>, String> {
+    let (mut reader, data_start, map) = open_safetensors_reader(reader, total_len, label)?;
     if map.len() != 1 {
         return Err(format!(
             "model.safetensors: esperado 1 tensor, encontrado {}",
@@ -482,15 +580,20 @@ fn read_f32(path: &Path, cfg: &StaticConfig) -> Result<Vec<f32>, String> {
         ));
     }
     let n = cfg.vocab_size * cfg.dim;
-    let weights = read_f32_tensor(&mut file, data_start, t, n, "model.safetensors")?;
+    let weights = read_f32_tensor(&mut reader, data_start, t, n, "model.safetensors")?;
     if weights.iter().any(|v| !v.is_finite()) {
         return Err("model.safetensors: `embeddings` contem NaN/Inf".into());
     }
     Ok(weights)
 }
 
-fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), String> {
-    let (mut file, data_start, map) = open_safetensors(path)?;
+fn read_int8_reader<R: Read + Seek>(
+    reader: R,
+    total_len: usize,
+    label: &str,
+    cfg: &StaticConfig,
+) -> Result<(Vec<i8>, Vec<f32>), String> {
+    let (mut reader, data_start, map) = open_safetensors_reader(reader, total_len, label)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int8.safetensors: esperado 2 tensores, encontrado {}",
@@ -517,14 +620,14 @@ fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), Str
     }
     let n = cfg.vocab_size * cfg.dim;
     let q = vec_u8_to_i8(read_u8_tensor(
-        &mut file,
+        &mut reader,
         data_start,
         emb,
         n,
         "model_int8.safetensors",
     )?);
     let scales = read_f32_tensor(
-        &mut file,
+        &mut reader,
         data_start,
         scales_entry,
         cfg.vocab_size,
@@ -536,14 +639,19 @@ fn read_int8(path: &Path, cfg: &StaticConfig) -> Result<(Vec<i8>, Vec<f32>), Str
     Ok((q, scales))
 }
 
-fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), String> {
+fn read_int4_reader<R: Read + Seek>(
+    reader: R,
+    total_len: usize,
+    label: &str,
+    cfg: &StaticConfig,
+) -> Result<(Vec<u8>, Vec<f32>), String> {
     if !cfg.dim.is_multiple_of(2) {
         return Err(format!(
             "model_int4.safetensors: dim {} deve ser par para int4",
             cfg.dim
         ));
     }
-    let (mut file, data_start, map) = open_safetensors(path)?;
+    let (mut reader, data_start, map) = open_safetensors_reader(reader, total_len, label)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int4.safetensors: esperado 2 tensores, encontrado {}",
@@ -570,9 +678,9 @@ fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
         ));
     }
     let n = cfg.vocab_size * packed_dim;
-    let q = read_u8_tensor(&mut file, data_start, emb, n, "model_int4.safetensors")?;
+    let q = read_u8_tensor(&mut reader, data_start, emb, n, "model_int4.safetensors")?;
     let scales = read_f32_tensor(
-        &mut file,
+        &mut reader,
         data_start,
         scales_entry,
         cfg.vocab_size,
@@ -584,14 +692,19 @@ fn read_int4(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
     Ok((q, scales))
 }
 
-fn read_int2(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), String> {
+fn read_int2_reader<R: Read + Seek>(
+    reader: R,
+    total_len: usize,
+    label: &str,
+    cfg: &StaticConfig,
+) -> Result<(Vec<u8>, Vec<f32>), String> {
     if !cfg.dim.is_multiple_of(4) {
         return Err(format!(
             "model_int2.safetensors: dim {} deve ser multiplo de 4 para int2",
             cfg.dim
         ));
     }
-    let (mut file, data_start, map) = open_safetensors(path)?;
+    let (mut reader, data_start, map) = open_safetensors_reader(reader, total_len, label)?;
     if map.len() != 2 {
         return Err(format!(
             "model_int2.safetensors: esperado 2 tensores, encontrado {}",
@@ -618,9 +731,9 @@ fn read_int2(path: &Path, cfg: &StaticConfig) -> Result<(Vec<u8>, Vec<f32>), Str
         ));
     }
     let n = cfg.vocab_size * packed_dim;
-    let q = read_u8_tensor(&mut file, data_start, emb, n, "model_int2.safetensors")?;
+    let q = read_u8_tensor(&mut reader, data_start, emb, n, "model_int2.safetensors")?;
     let codebooks = read_f32_tensor(
-        &mut file,
+        &mut reader,
         data_start,
         cbs,
         cfg.vocab_size * 4,
@@ -1192,7 +1305,21 @@ fn pool_l2_into(
 }
 
 pub(crate) fn l2_normalize(v: &mut [f32]) {
-    let norm = ops::dot_f32(v, v).sqrt();
+    #[cfg(not(target_arch = "wasm32"))]
+    let sq = ops::dot_f32(v, v);
+    #[cfg(target_arch = "wasm32")]
+    let sq = {
+        let mut acc = [0f32; 8];
+        let (chunks, rem) = v.as_chunks::<8>();
+        for c in chunks {
+            for l in 0..8 {
+                acc[l] += c[l] * c[l];
+            }
+        }
+        let tail: f32 = rem.iter().map(|&x| x * x).sum();
+        acc.iter().sum::<f32>() + tail
+    };
+    let norm = sq.sqrt();
     if norm > 0.0 {
         let inv = 1.0 / norm;
         v.iter_mut().for_each(|x| *x *= inv);
@@ -1437,5 +1564,62 @@ mod tests {
         let (e4, t4) = m4.embed(&refs, 512).unwrap();
         assert_eq!(t1, t4);
         assert_eq!(e1, e4);
+    }
+
+    #[test]
+    fn from_bytes_matches_disk_and_supports_format_override() {
+        let tok_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sururu-ptbr-32k/tokenizer.json");
+        let tok_json = std::fs::read_to_string(&tok_path).unwrap();
+        let vocab = 32_768usize;
+        let dim = 8usize;
+        let packed_dim = dim / 2;
+        let mut q = vec![0u8; vocab * packed_dim];
+        for (i, b) in q.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29) + 11) & 0xFF) as u8;
+        }
+        let scales: Vec<f32> = (0..vocab)
+            .map(|r| 0.01 + (r % 13) as f32 * 0.002)
+            .collect();
+        let q_bytes = q.len();
+        let s_bytes = scales.len() * 4;
+        let hdr = format!(
+            r#"{{"embeddings":{{"dtype":"U8","shape":[{vocab},{packed_dim}],"data_offsets":[0,{q_bytes}]}},"scales":{{"dtype":"F32","shape":[{vocab}],"data_offsets":[{q_bytes},{}]}}}}"#,
+            q_bytes + s_bytes
+        );
+        let hbytes = hdr.as_bytes();
+        let mut st = Vec::with_capacity(8 + hbytes.len() + q_bytes + s_bytes);
+        st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(hbytes);
+        st.extend_from_slice(&q);
+        for &s in &scales {
+            st.extend_from_slice(&s.to_le_bytes());
+        }
+        let cfg_int8 = format!(
+            r#"{{"format_version":1,"model_id":"test-int4","arch":"static-embedding-v1","vocab_size":{vocab},"dim":{dim},"pooling":"mean","normalize":"l2","pad_id":1,"tokenizer_id":"altomar-br/sururu-ptbr-32k","weights_format":"int8","max_seq_len":512}}"#
+        );
+        // Com override para int4, carrega mesmo com weights_format="int8" no JSON.
+        let m = StaticModel::from_bytes_with_format(&cfg_int8, &tok_json, &st, Some("int4"), 1)
+            .unwrap();
+        assert_eq!(m.weights_format(), "int4");
+        assert_eq!(m.dim(), dim);
+        let (emb, toks) = m
+            .embed(&["Busca semântica em português brasileiro."], 0)
+            .unwrap();
+        assert!(toks > 0);
+        let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "norm={norm}");
+
+        // Se o diretorio real do Pititinga-1 estiver presente, valida paridade exata disco vs memoria.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist/pititinga-1");
+        if dir.join("atlantico.json").exists() && dir.join("model_int8.safetensors").exists() {
+            let disk = StaticModel::load_with_threads(&dir, 1).unwrap();
+            let cfg_src = std::fs::read_to_string(dir.join("atlantico.json")).unwrap();
+            let tok_src = std::fs::read_to_string(dir.join("tokenizer.json")).unwrap();
+            let w8 = std::fs::read(dir.join("model_int8.safetensors")).unwrap();
+            let mem = StaticModel::from_bytes(&cfg_src, &tok_src, &w8, 1).unwrap();
+            let sample = ["", "Resolução do Banco Central sobre Pix.", "Ação judicial."];
+            assert_eq!(disk.embed(&sample, 0).unwrap(), mem.embed(&sample, 0).unwrap());
+        }
     }
 }

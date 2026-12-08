@@ -1,8 +1,10 @@
 //! Arquitetura e presets oficiais do atlantico-encoder (espelho exato de model/encoder.py).
 
 use crate::json::{self, Value};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::weights::expected_tensor_specs;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelMode {
     Backbone,
@@ -10,6 +12,7 @@ pub enum ModelMode {
     Reranker,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     pub vocab_matrix: usize,
@@ -31,6 +34,7 @@ pub struct ModelConfig {
     pub mrl_dims: Vec<usize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ModelConfig {
     /// Preset `small` (16L x 512, E=128): 60.916.224 parametros de backbone (+513 se reranker).
     pub fn small(mode: ModelMode) -> Self {

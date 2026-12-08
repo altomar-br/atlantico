@@ -1,8 +1,11 @@
 //! Deteccao de hardware CPU (arquitetura, threads e recursos SIMD) e pool persistente de threads
 //! com escalonamento dinamico (work-stealing por `AtomicUsize` para CPUs hibridas P+E cores).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,9 @@ pub struct CpuInfo {
 
 impl CpuInfo {
     pub fn detect() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let threads = 1;
+        #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -49,11 +55,44 @@ impl CpuInfo {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub struct ThreadPool;
+
+#[cfg(target_arch = "wasm32")]
+impl ThreadPool {
+    pub fn new(_num_threads: usize) -> Self {
+        Self
+    }
+
+    pub fn num_threads(&self) -> usize {
+        1
+    }
+
+    pub fn parallel<F>(&self, _max_workers: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        f(0, 1);
+    }
+
+    pub fn parallel_chunks<F>(&self, total: usize, _chunk: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if total > 0 {
+            f(0, total);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 const WORKER_SPINS: u32 = 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const MAIN_SPINS: u32 = 2048;
 
 /// Estado compartilhado lock-free no caminho quente (spin-then-park) entre a thread chamadora
 /// e os workers persistentes. Em trabalho ocioso estaciona em `Condvar` (0% CPU).
+#[cfg(not(target_arch = "wasm32"))]
 struct Shared {
     active: AtomicUsize,
     func: AtomicUsize,
@@ -71,6 +110,7 @@ struct Shared {
 
 /// Pool persistente de threads (zero deps, zero spawn por chamada, spin-then-park entre camadas).
 /// A thread chamadora executa o indice `0`; `num_threads - 1` workers executam `1..num_threads`.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ThreadPool {
     num_threads: usize,
     shared: Arc<Shared>,
@@ -78,8 +118,10 @@ pub struct ThreadPool {
     dispatch_lock: Mutex<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn noop(_: usize, _: usize, _: usize) {}
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ThreadPool {
     pub fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
@@ -199,6 +241,7 @@ impl ThreadPool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(tid: usize, total_workers: usize, sh: &Shared) {
     let mut last_gen = 0u64;
     loop {
@@ -257,6 +300,7 @@ fn worker_loop(tid: usize, total_workers: usize, sh: &Shared) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
