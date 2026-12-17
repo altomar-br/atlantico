@@ -309,6 +309,41 @@ pub fn preferred_q8_layout(rows: usize) -> Q8Layout {
     Q8Layout::Packed4
 }
 
+/// Verifica em runtime se a CPU x86_64 suporta AVX-512 VNNI (`vpdpbusd` 512-bit + VL/BW + AVX2/FMA).
+#[inline]
+pub fn use_avx512_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Calcula `-sum(w_block)` (`i16`) por bloco contiguo de 32 pesos em `quants` quando
+/// AVX-512 VNNI esta disponivel (para compensar o deslocamento `x_u8 = x_i8 + 128` no `vpdpbusd`).
+fn compute_neg_block_sums(quants: &[i8], layout: Q8Layout) -> Vec<i16> {
+    if !use_avx512_vnni() || layout == Q8Layout::Packed4I8mm {
+        return Vec::new();
+    }
+    quants
+        .as_chunks::<Q8_BLOCK>()
+        .0
+        .iter()
+        .map(|blk| {
+            let sum: i32 = blk.iter().map(|&v| i32::from(v)).sum();
+            (-sum) as i16
+        })
+        .collect()
+}
+
 /// Matriz quantizada em `Q8_0`: blocos de 32 pesos (`i8`) com escala FP16 (`u16`),
 /// ou quantizacao simetrica por linha (`row_scales: Some(Vec<f32>)`, sem escalas por bloco).
 pub struct Q8Matrix {
@@ -319,6 +354,9 @@ pub struct Q8Matrix {
     pub scales: Vec<u16>,
     pub row_scales: Option<Vec<f32>>,
     pub quants: Vec<i8>,
+    /// Em x86_64 com AVX-512 VNNI: `-sum(w_block)` por bloco de 32 pesos (mesma ordem de blocos de `quants`).
+    /// Vazio em ARM64 e em x86_64 sem VNNI (zero overhead de memoria).
+    pub neg_block_sums: Vec<i16>,
 }
 
 impl Q8Matrix {
@@ -388,6 +426,7 @@ impl Q8Matrix {
             }
         };
 
+        let neg_block_sums = compute_neg_block_sums(&quants, layout);
         Self {
             rows,
             cols,
@@ -396,6 +435,7 @@ impl Q8Matrix {
             scales: Vec::new(),
             row_scales: Some(row_scales),
             quants,
+            neg_block_sums,
         }
     }
 
@@ -438,15 +478,19 @@ impl Q8Matrix {
         }
 
         match layout {
-            Q8Layout::RowMajor => Self {
-                rows,
-                cols,
-                blocks_per_row: bpr,
-                layout,
-                scales: rm_scales,
-                row_scales: None,
-                quants: rm_quants,
-            },
+            Q8Layout::RowMajor => {
+                let neg_block_sums = compute_neg_block_sums(&rm_quants, layout);
+                Self {
+                    rows,
+                    cols,
+                    blocks_per_row: bpr,
+                    layout,
+                    scales: rm_scales,
+                    row_scales: None,
+                    quants: rm_quants,
+                    neg_block_sums,
+                }
+            }
             Q8Layout::Packed4 | Q8Layout::Packed4I8mm => {
                 let mut scales = Vec::with_capacity(total_blocks);
                 let mut quants = Vec::with_capacity(src.len());
@@ -475,6 +519,7 @@ impl Q8Matrix {
                         }
                     }
                 }
+                let neg_block_sums = compute_neg_block_sums(&quants, layout);
                 Self {
                     rows,
                     cols,
@@ -483,6 +528,7 @@ impl Q8Matrix {
                     scales,
                     row_scales: None,
                     quants,
+                    neg_block_sums,
                 }
             }
         }
@@ -956,6 +1002,18 @@ mod tests {
             i8.dequantize_row(r, &mut o_i8);
             assert_eq!(o_rm, o_p4, "Packed4 divergiu na linha {r}");
             assert_eq!(o_rm, o_i8, "Packed4I8mm divergiu na linha {r}");
+        }
+        if use_avx512_vnni() {
+            assert_eq!(rm.neg_block_sums.len(), rows * (cols / 32));
+            assert_eq!(p4.neg_block_sums.len(), rows * (cols / 32));
+            assert!(i8.neg_block_sums.is_empty());
+            for (b, blk) in p4.quants.as_chunks::<32>().0.iter().enumerate() {
+                let s: i32 = blk.iter().map(|&v| i32::from(v)).sum();
+                assert_eq!(p4.neg_block_sums[b], (-s) as i16);
+            }
+        } else {
+            assert!(rm.neg_block_sums.is_empty());
+            assert!(p4.neg_block_sums.is_empty());
         }
     }
 }
