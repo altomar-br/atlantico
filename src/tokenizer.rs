@@ -437,6 +437,7 @@ pub struct Tokenizer {
     added: Vec<(String, u32)>,
     added_first_byte: [bool; 256],
     added_single_byte: Option<u8>,
+    lowercase_norm: bool,
 }
 
 /// Mapa inverso ByteLevel char -> byte original (`u16::MAX` se fora do alfabeto ByteLevel).
@@ -476,6 +477,29 @@ fn expect_eq(v: &Value, path: &[&str], want: &Value) -> Result<(), String> {
             path.join(".")
         ))
     }
+}
+
+fn validate_normalizer(v: &Value) -> Result<bool, String> {
+    let ty = field(v, &["type"])?
+        .as_str()
+        .ok_or("tokenizer.json: normalizer.type nao e string")?;
+    if ty == "NFC" {
+        return Ok(false);
+    }
+    if ty == "Sequence" {
+        let items = field(v, &["normalizers"])?
+            .as_array()
+            .ok_or("tokenizer.json: normalizer.normalizers nao e lista")?;
+        if items.len() == 2
+            && expect_eq(&items[0], &["type"], &Value::Str("NFC".into())).is_ok()
+            && expect_eq(&items[1], &["type"], &Value::Str("Lowercase".into())).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "tokenizer.json: normalizer nao suportado ({ty:?}); esperado NFC ou Sequence([NFC, Lowercase])"
+    ))
 }
 
 fn validate_post_processor(v: &Value) -> Result<(), String> {
@@ -532,7 +556,7 @@ impl Tokenizer {
         let root = json::parse(src)?;
         let s = |x: &str| Value::Str(x.to_string());
 
-        expect_eq(&root, &["normalizer", "type"], &s("NFC"))?;
+        let lowercase_norm = validate_normalizer(field(&root, &["normalizer"])?)?;
         validate_post_processor(field(&root, &["post_processor"])?)?;
         let pre = field(&root, &["pre_tokenizer", "pretokenizers"])?
             .as_array()
@@ -685,6 +709,7 @@ impl Tokenizer {
             added,
             added_first_byte,
             added_single_byte,
+            lowercase_norm,
         })
     }
 
@@ -768,6 +793,11 @@ impl Tokenizer {
                 seg.into()
             } else {
                 seg.nfc().collect::<String>().into()
+            };
+            let seg: Cow<str> = if self.lowercase_norm && seg.chars().any(char::is_uppercase) {
+                seg.to_lowercase().into()
+            } else {
+                seg
             };
             for piece in pretok::split_iter(&seg) {
                 self.bpe(piece, out);

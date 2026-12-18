@@ -455,6 +455,26 @@ async function main() {
       }
       const qAvgUs = ((performance.now() - tBench0) * 1000) / 200;
 
+      // Guarda ALL-CAPS: frase inteiramente em caixa alta preserva semantica vs caixa mista;
+      // sigla isolada ("STF") permanece em maiusculas.
+      const mixedNf = client.embedDense(
+        handle,
+        "Nota fiscal de prestação de serviços em nuvem",
+        0,
+        384,
+      );
+      const upperNf = client.embedDense(
+        handle,
+        "NOTA FISCAL DE PRESTAÇÃO DE SERVIÇOS EM NUVEM",
+        0,
+        384,
+      );
+      const nfCos = cosine(mixedNf.values, upperNf.values);
+      assert(nfCos > 0.90, `ALL-CAPS guard ${v.fmt}: cos=${nfCos} <= 0.90`);
+      const stfU = client.embedDense(handle, "STF", 0, 384);
+      const stfL = client.embedDense(handle, "stf", 0, 384);
+      assert(cosine(stfU.values, stfL.values) < 0.9999, `sigla STF alterada em ${v.fmt}`);
+
       client.exports.free_dense(handle);
 
       rows.push({
