@@ -3,6 +3,7 @@
 //! Pesos: `model.safetensors` (F32), `model_int8.safetensors`, `model_int4.safetensors` ou `model_int2.safetensors`.
 //! Forward: tokenizer Sururu-32k -> pooling SIMD (com deduplicacao em textos medios/longos) -> L2.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -239,7 +240,9 @@ impl StaticModel {
             };
             let mut total_tokens = 0usize;
             for (text, dst) in texts.iter().zip(out.chunks_exact_mut(dim)) {
-                self.tokenizer.encode_single_into(text, cap, &mut ws.ids);
+                let norm = normalize_all_caps(text);
+                self.tokenizer
+                    .encode_single_into(norm.as_ref(), cap, &mut ws.ids);
                 total_tokens += ws.ids.len();
                 pool_l2_into(&self.weights, &ws.ids, dim, pad_id, dst, &mut ws.dedup)?;
             }
@@ -276,7 +279,8 @@ impl StaticModel {
                 }
                 let end = (start + chunk).min(n_texts);
                 for idx in start..end {
-                    self.tokenizer.encode_single_into(texts[idx], cap, ids);
+                    let norm = normalize_all_caps(texts[idx]);
+                    self.tokenizer.encode_single_into(norm.as_ref(), cap, ids);
                     local_tokens += ids.len();
                     // SAFETY: cada `idx` e unico via `fetch_add`, entao as fatias em `out` sao disjuntas.
                     let dst = unsafe {
@@ -299,6 +303,54 @@ impl StaticModel {
             return Err(e);
         }
         Ok(total_tokens.into_inner())
+    }
+}
+
+/// Normaliza frases inteiramente em CAIXA ALTA (comuns em notas fiscais, ERPs e cabeçalhos
+/// legados) para minúsculas antes da tokenização no `Sururu-32k`, driblando a ausência de
+/// normalizador condicional no schema `tokenizer.json` do Hugging Face (`model2vec` /
+/// `SentenceTransformers`).
+///
+/// Regras:
+/// - Qualquer texto com ao menos uma letra minúscula retorna intacto sem alocação (`Cow::Borrowed`).
+/// - Siglas e códigos curtos (`"STF"`, `"LGPD"`, `"CFOP 5102"`, `"CID-10 E11"`, `"ICMS SP"`)
+///   permanecem inalterados.
+/// - Dispara apenas com 0 minúsculas e (`upper_words >= 3` ou `upper_words >= 2 && upper_chars >= 10`).
+pub fn normalize_all_caps(text: &str) -> Cow<'_, str> {
+    if text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut upper_words = 0usize;
+    let mut upper_chars = 0usize;
+    let mut in_word = false;
+    let mut word_has_upper = false;
+
+    for ch in text.chars() {
+        if ch.is_lowercase() {
+            return Cow::Borrowed(text);
+        }
+        if ch.is_alphabetic() {
+            if !in_word {
+                in_word = true;
+                word_has_upper = false;
+            }
+            if ch.is_uppercase() {
+                upper_chars += 1;
+                if !word_has_upper {
+                    word_has_upper = true;
+                    upper_words += 1;
+                }
+            }
+        } else {
+            in_word = false;
+            word_has_upper = false;
+        }
+    }
+
+    if upper_words >= 3 || (upper_words >= 2 && upper_chars >= 10) {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -1630,6 +1682,50 @@ mod tests {
                 disk.embed(&sample, 0).unwrap(),
                 mem.embed(&sample, 0).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn all_caps_guard_preserves_mixed_case_and_short_acronyms() {
+        for kept in [
+            "",
+            "1234567",
+            "STF",
+            "LGPD",
+            "PIX",
+            "CFOP 5102",
+            "CID-10 E11",
+            "ICMS SP",
+            "NF-E",
+            "O STF julgou a LGPD em 2026.",
+            "Contrato de Prestação de Serviços",
+        ] {
+            let out = normalize_all_caps(kept);
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "nao deveria normalizar `{kept}`, virou `{out}`"
+            );
+            assert_eq!(out.as_ref(), kept);
+        }
+
+        for (src, want) in [
+            ("NOTA FISCAL", "nota fiscal"),
+            ("DISPENSA DE LICITAÇÃO", "dispensa de licitação"),
+            (
+                "CONTRATO DE PRESTAÇÃO DE SERVIÇOS EM NUVEM",
+                "contrato de prestação de serviços em nuvem",
+            ),
+            (
+                "ACÓRDÃO DO STF SOBRE RESPONSABILIDADE CIVIL BANCÁRIA",
+                "acórdão do stf sobre responsabilidade civil bancária",
+            ),
+        ] {
+            let out = normalize_all_caps(src);
+            assert!(
+                matches!(out, Cow::Owned(_)),
+                "deveria normalizar `{src}` para minusculas"
+            );
+            assert_eq!(out.as_ref(), want);
         }
     }
 }

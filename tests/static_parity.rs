@@ -74,3 +74,56 @@ fn static_matches_model2vec() {
         sum_cos / n_cos as f64
     );
 }
+
+#[test]
+fn static_all_caps_guard_recovers_semantic_similarity() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let model_dir = root.join("../dist/pititinga-1");
+    if !model_dir.join("atlantico.json").exists() {
+        return;
+    }
+    let model = StaticModel::load(&model_dir).unwrap();
+    let pairs = [
+        (
+            "ACÓRDÃO DO STF SOBRE RESPONSABILIDADE CIVIL BANCÁRIA",
+            "Acórdão do STF sobre responsabilidade civil bancária",
+            "acórdão do stf sobre responsabilidade civil bancária",
+        ),
+        (
+            "DISPENSA DE LICITAÇÃO POR VALOR CONFORME LEI 14.133/2021",
+            "Dispensa de licitação por valor conforme Lei 14.133/2021",
+            "dispensa de licitação por valor conforme lei 14.133/2021",
+        ),
+        (
+            "NOTA FISCAL DE PRESTAÇÃO DE SERVIÇOS EM NUVEM",
+            "Nota fiscal de prestação de serviços em nuvem",
+            "nota fiscal de prestação de serviços em nuvem",
+        ),
+    ];
+    for (upper, mixed, lower) in pairs {
+        let (embs, _) = model
+            .embed(&[upper, mixed, lower], model.max_seq_len())
+            .unwrap();
+        let d = model.dim();
+        let e_up = &embs[..d];
+        let e_mix = &embs[d..2 * d];
+        let e_low = &embs[2 * d..];
+        let cos_up_low = cosine(e_up, e_low);
+        let cos_up_mix = cosine(e_up, e_mix);
+        assert!(
+            (cos_up_low - 1.0).abs() < 1e-6,
+            "all-caps deve coincidir exatamente com minusculas: cos={cos_up_low} em {upper:?}"
+        );
+        assert!(
+            cos_up_mix > 0.85,
+            "all-caps deve recuperar proximidade com caixa mista: cos={cos_up_mix} em {upper:?}"
+        );
+    }
+    // Siglas curtas isoladas nao devem ser convertidas para minusculas.
+    let (sigla_embs, _) = model.embed(&["STF", "stf"], model.max_seq_len()).unwrap();
+    let d = model.dim();
+    assert!(
+        cosine(&sigla_embs[..d], &sigla_embs[d..]) < 0.999,
+        "sigla curta isolada nao deve sofrer lowercase"
+    );
+}
