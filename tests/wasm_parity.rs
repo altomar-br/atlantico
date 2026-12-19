@@ -114,7 +114,9 @@ fn wasm_matches_native_for_ambore_and_pititinga() {
         if i > 0 {
             payload.push(',');
         }
-        let (v, _) = sparse_model.encode_one(text, SparseRoute::Query, 0).unwrap();
+        let (v, _) = sparse_model
+            .encode_one(text, SparseRoute::Query, 0)
+            .unwrap();
         payload.push_str("{\"indices\":");
         push_u32_array(&mut payload, &v.indices);
         payload.push_str(",\"values\":");
@@ -149,7 +151,8 @@ fn wasm_matches_native_for_ambore_and_pititinga() {
     }
     payload.push_str("}}");
 
-    let tmp_path = std::env::temp_dir().join(format!("atlantico_wasm_ref_{}.json", std::process::id()));
+    let tmp_path =
+        std::env::temp_dir().join(format!("atlantico_wasm_ref_{}.json", std::process::id()));
     std::fs::write(&tmp_path, &payload).unwrap();
 
     let status = Command::new("node")

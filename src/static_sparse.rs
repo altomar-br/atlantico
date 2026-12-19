@@ -493,7 +493,9 @@ fn read_i64_tensor<R: Read + Seek>(
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader
+        .read_exact(dst)
+        .map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = i64::from_le_bytes(v.to_ne_bytes());
@@ -521,7 +523,9 @@ fn read_i32_tensor<R: Read + Seek>(
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader
+        .read_exact(dst)
+        .map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = i32::from_le_bytes(v.to_ne_bytes());
@@ -783,7 +787,10 @@ mod tests {
         let tok_src = std::fs::read_to_string(dir.join("tokenizer.json")).unwrap();
         let st_bytes = std::fs::read(dir.join("model.safetensors")).unwrap();
         let mem = StaticSparseModel::from_bytes(&cfg_src, &tok_src, &st_bytes, 1).unwrap();
-        assert_eq!(mem.encode_batch(&docs, SparseRoute::Document, 0).unwrap(), (v1, t1));
+        assert_eq!(
+            mem.encode_batch(&docs, SparseRoute::Document, 0).unwrap(),
+            (v1, t1)
+        );
         assert_eq!(
             mem.encode_one("licitação dispensa TCU", SparseRoute::Query, 0)
                 .unwrap()
@@ -797,7 +804,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atlantico_csr_mem_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("m.safetensors");
-        write_test_safetensors(&p, &[0, 2, 2, 3, 4], &[0, 2, 2, 3], &[0.5, 0.2, 1.5, 0.8], 4);
+        write_test_safetensors(
+            &p,
+            &[0, 2, 2, 3, 4],
+            &[0, 2, 2, 3],
+            &[0.5, 0.2, 1.5, 0.8],
+            4,
+        );
         let bytes = std::fs::read(&p).unwrap();
         assert_eq!(read_csr(&p, 4).unwrap(), read_csr_bytes(&bytes, 4).unwrap());
         let _ = std::fs::remove_dir_all(&dir);

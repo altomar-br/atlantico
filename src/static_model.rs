@@ -85,7 +85,8 @@ impl StaticModel {
         };
         let weights_path = dir.join(weights_file);
         let (file, file_len) = open_file_with_len(&weights_path)?;
-        let weights = read_weights_reader(file, file_len, &weights_path.display().to_string(), &cfg)?;
+        let weights =
+            read_weights_reader(file, file_len, &weights_path.display().to_string(), &cfg)?;
         Ok(Self::finish_build(cfg, tokenizer, weights, threads))
     }
 
@@ -491,7 +492,9 @@ pub(crate) fn read_u16_tensor<R: Read + Seek>(
     // SAFETY: `out` e valido para escrita de `expected_bytes` bytes contiguos.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader
+        .read_exact(dst)
+        .map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = u16::from_le_bytes(v.to_ne_bytes());
@@ -520,7 +523,9 @@ pub(crate) fn read_f32_tensor<R: Read + Seek>(
     // todos os valores lidos sao validados contra NaN/Inf pelos chamadores.
     let dst =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, expected_bytes) };
-    reader.read_exact(dst).map_err(|e| format!("{label}: {e}"))?;
+    reader
+        .read_exact(dst)
+        .map_err(|e| format!("{label}: {e}"))?;
     #[cfg(target_endian = "big")]
     for v in &mut out {
         *v = f32::from_le_bytes(v.to_ne_bytes());
@@ -1578,9 +1583,7 @@ mod tests {
         for (i, b) in q.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(29) + 11) & 0xFF) as u8;
         }
-        let scales: Vec<f32> = (0..vocab)
-            .map(|r| 0.01 + (r % 13) as f32 * 0.002)
-            .collect();
+        let scales: Vec<f32> = (0..vocab).map(|r| 0.01 + (r % 13) as f32 * 0.002).collect();
         let q_bytes = q.len();
         let s_bytes = scales.len() * 4;
         let hdr = format!(
@@ -1618,8 +1621,15 @@ mod tests {
             let tok_src = std::fs::read_to_string(dir.join("tokenizer.json")).unwrap();
             let w8 = std::fs::read(dir.join("model_int8.safetensors")).unwrap();
             let mem = StaticModel::from_bytes(&cfg_src, &tok_src, &w8, 1).unwrap();
-            let sample = ["", "Resolução do Banco Central sobre Pix.", "Ação judicial."];
-            assert_eq!(disk.embed(&sample, 0).unwrap(), mem.embed(&sample, 0).unwrap());
+            let sample = [
+                "",
+                "Resolução do Banco Central sobre Pix.",
+                "Ação judicial.",
+            ];
+            assert_eq!(
+                disk.embed(&sample, 0).unwrap(),
+                mem.embed(&sample, 0).unwrap()
+            );
         }
     }
 }
