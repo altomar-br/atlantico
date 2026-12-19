@@ -1,6 +1,6 @@
 # Atlântico
 
-Runtime nativo do altomar para inferência local de busca esparsa e embeddings em português brasileiro, sem Python nem PyTorch no caminho de execução. Implementado em Rust (única dependência de crate: `unicode-normalization`), com aceleração CPU SIMD (`NEON`/`i8mm`/`dotprod` em `aarch64` e `AVX2`/`FMA` em `x86_64`), C ABI v1 e biblioteca compartilhada pronta para integração.
+Runtime nativo da altomar para inferência local de busca esparsa e embeddings em português brasileiro, sem Python nem PyTorch no caminho de execução. Implementado em Rust (única dependência de crate: `unicode-normalization`), com aceleração CPU SIMD (`NEON`/`i8mm`/`dotprod` em `aarch64` e `AVX2`/`FMA` em `x86_64`), C ABI v1 e biblioteca compartilhada pronta para integração.
 
 ## Modelos da Onda 1
 
