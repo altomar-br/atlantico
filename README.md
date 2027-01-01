@@ -1,45 +1,49 @@
 # Atlântico
 
-Runtime nativo da altomar para inferência local de busca esparsa e embeddings em português brasileiro, sem Python nem PyTorch no caminho de execução. Implementado em Rust (única dependência de crate: `unicode-normalization`), com aceleração CPU SIMD (`NEON`/`i8mm`/`dotprod` em `aarch64` e `AVX2`/`FMA` em `x86_64`), C ABI v1 e biblioteca compartilhada pronta para integração.
+Motor nativo da Altomar para rodar modelos de busca, embeddings e proteção de dados pessoais (PII) localmente, sem Python e sem PyTorch na execução. Escrito em Rust com apenas uma dependência externa (`unicode-normalization`), roda direto na CPU (macOS, Linux e Windows), oferece integração via biblioteca C e Python, e também compila em WebAssembly para executar tudo dentro do navegador.
 
-## Modelos da Onda 1
+Histórico completo de atualizações desta versão: [`CHANGELOG.md`](CHANGELOG.md).
 
-- **Amborê-1 (`static-sparse-v1`, `altomar-br/ambore-1`):** recuperação esparsa estática PT-BR sem IDF nem stemmer externo, matriz CSR `32.768 × 32.768` (`136.062` entradas não nulas), `1,35 MB` (`1,29 MiB`) em disco, contexto até `2.048` tokens, rotas `document` e `query`. Marca `0,5397` nDCG@10 nas 6 tarefas de Retrieval do MTEB-BR (superando `BM25-PT` com `0,5376` em 4/6 tarefas).
-- **Pititinga-1 (`static-embedding-v1`, `altomar-br/pititinga-1`):** embeddings estáticos densos PT-BR, `12,6M` parâmetros, `384d`, contexto até `8.192` tokens, quantização `int4` (`6,42 MB`), `int8` (`12,71 MB`) e `F32` (`50,3 MB`). Combinado ao `Amborê-1` por RRF (`50/50`, `7,77 MB` totais em disco), eleva o Retrieval do `Pititinga-1 int4` em `+3,91` pontos nas 6 tarefas do MTEB-BR (`0,4938 -> 0,5329`, sem regressão).
-- **Tokenizadores nativos PT-BR:** `altomar-br/sururu-ptbr-32k` e `altomar-br/aratu-ptbr-49k`.
-- Todos os artefatos públicos ficam em https://huggingface.co/altomar-br sob licença Apache 2.0.
+## Modelos disponíveis
 
-## Reprodução em 30 segundos
+- **Amborê-1 (`altomar-br/ambore-1`):** modelo de busca lexical inteligente para português brasileiro (`1,35 MB` em disco, até `2.048` tokens). Não depende de estatísticas globais da base nem de stemmer externo e já entende variações de palavras na indexação. Atinge `0,5397` de precisão de ranqueamento nas 6 tarefas de busca do MTEB-BR v1, superando o BM25 tradicional e modelos esparsos multilíngues muito maiores.
+- **Pititinga-1 (`altomar-br/pititinga-1`):** modelo leve de embeddings semânticos para português brasileiro (`12,6M` parâmetros, vetores de `384` dimensões, até `8.192` tokens), disponível em versões compactas de `6,42 MB` (`int4`), `12,71 MB` (`int8`) e `50,3 MB` (`F32`). Inclui proteção automática para textos escritos inteiramente em maiúsculas (comuns em notas fiscais e sistemas corporativos), preservando siglas isoladas como `STF` e `LGPD`. Combinado ao Amborê-1 em busca híbrida (`7,77 MB` no total), melhora os resultados em todas as 6 tarefas de busca do MTEB-BR.
+- **Tatuí-1 (`altomar-br/tatui-1-pii`):** detector e mascarador reversível de dados pessoais para português brasileiro e espanhol, cobrindo os **19 países da América Latina**. Combina um modelo neural compacto (`57,9M` parâmetros, `63,81 MB` / `60,85 MiB` em disco, contexto de até `8.192` tokens) com validadores matemáticos oficiais de documentos (incluindo o novo CNPJ alfanumérico 2026 da Receita Federal, CPF, CNH, CURP, RFC, CUIT/CUIL, RUT, NIT, RUC e demais documentos nacionais). Brasil, México, Argentina, Chile, Colômbia e Peru contam com treino dedicado e avaliação cega completa; os outros 13 países contam com validadores dedicados somados à camada neural em espanhol. Roda em cerca de `21 ms` em mensagens curtas e `40 ms` em documentos completos na CPU, além de rodar direto no navegador em WebAssembly.
+- **Tokenizadores nativos em português:** `altomar-br/sururu-ptbr-32k` e `altomar-br/aratu-ptbr-49k`.
 
-Baixe o pacote pré-compilado da página de Releases do GitHub (`macos-arm64`, `linux-x86_64` ou `windows-x86_64`) e os arquivos do `altomar-br/ambore-1` (e, opcionalmente, `altomar-br/pititinga-1`).
+Todos os modelos públicos estão em https://huggingface.co/altomar-br sob licença Apache 2.0 e sem nenhuma telemetria.
 
-### 1. CLI pura (sem Python)
+## Como começar em 30 segundos
+
+Baixe o pacote pré-compilado na página de Releases do GitHub (`macos-arm64`, `linux-x86_64` ou `windows-x86_64`) e os arquivos do modelo desejado (`altomar-br/ambore-1`, `altomar-br/pititinga-1` ou `altomar-br/tatui-1-pii`).
+
+### 1. Linha de comando (sem Python)
 
 ```bash
-# Inspecionar ambiente e modelo
+# Conferir ambiente e informações do modelo
 ./atlantico info --model ./ambore-1
 
-# Codificar documento e consulta com o Ambore-1 (static-sparse-v1)
+# Indexar um documento e buscar com o Amborê-1
 ./atlantico embed --model ./ambore-1 --route document "A Lei 14.133/2021 define limites para dispensa de licitação por valor."
 ./atlantico embed --model ./ambore-1 --route query "dispensa de licitação por valor"
 
-# Codificar texto com o Pititinga-1 (static-embedding-v1, 384d)
+# Gerar embedding semântico com o Pititinga-1
 ./atlantico embed --model ./pititinga-1 "O IBGE calcula o IPCA em 12 meses."
 ```
 
-### 2. Busca esparsa e híbrida RRF em Python (stdlib pura, sem PyTorch ou NumPy)
+### 2. Python (sem instalar PyTorch ou NumPy)
 
-O pacote de release inclui `python/atlantico.py` e `python/demo_ambore.py`, carregando automaticamente `libatlantico.{dylib,so}` ou `atlantico.dll` da raiz extraída:
+O pacote de release inclui `python/atlantico.py` e `python/demo_ambore.py`, usando apenas a biblioteca padrão do Python para carregar `libatlantico.{dylib,so}` ou `atlantico.dll`:
 
 ```bash
-# Busca esparsa (indice invertido em memoria sobre o Ambore-1)
+# Busca lexical em memória com o Amborê-1
 python3 python/demo_ambore.py --sparse ./ambore-1
 
-# Busca hibrida RRF (Ambore-1 + Pititinga-1)
+# Busca híbrida combinando Amborê-1 e Pititinga-1
 python3 python/demo_ambore.py --sparse ./ambore-1 --dense ./pititinga-1
 ```
 
-Exemplo direto com a API Python `ctypes`:
+Exemplo de busca com o Amborê-1:
 
 ```python
 from atlantico import AtlanticoModel
@@ -49,23 +53,48 @@ with AtlanticoModel("./ambore-1") as model:
     q_idx, q_val = model.embed_sparse("regras do Pix Banco Central", route="query")
 ```
 
-## Desempenho medido (`Amborê-1`, CPU)
+Exemplo de proteção e mascaramento reversível de dados pessoais com o Tatuí-1:
 
-Medido com `bench_static` (`route=document` e `route=query`):
+```python
+from atlantico import AtlanticoRedactModel, REGION_LATAM
 
-| plataforma | RSS modelo | `doc b1` 20 tok (1t) | `doc b1` 456 tok (1t) | `doc b64` 20 tok (MT) | `query b1` 20 tok (1t) |
+with AtlanticoRedactModel("./tatui-1-pii") as model:
+    res = model.redact(
+        "Carlos Mendes, CPF 529.982.247-25, reside em São Paulo.",
+        profile="strict",     # "strict" prioriza proteção máxima; "balanced" equilibra legibilidade
+        regions=REGION_LATAM, # Brasil + América Latina (19 países) + padrões globais
+    )
+    print(res["textoMascarado"])
+    # -> [PESSOA_1], CPF [CPF_1], reside em São Paulo.
+```
+
+## Velocidade medida na CPU
+
+### Amborê-1 (busca)
+
+| plataforma | memória usada | texto curto (1 thread) | texto longo (1 thread) | lote curto (multithread) | consulta curta (1 thread) |
 |---|---:|---:|---:|---:|---:|
-| Apple M3 (`aarch64`, 4t) | `17,6–19,8 MiB` | `1,6 us` (`600k docs/s`) | `24,6 us` (`40k docs/s`) | `1.166.640 docs/s` | — |
-| Windows Server 2025, AMD EPYC 7763 (`x86_64`, 1c/2t, MSVC) | `17,9 MiB` | `6,7 us` (`149k docs/s`) | `44,1 us` (`21k docs/s`) | `329.897 docs/s` | `2,5 us` (`388k q/s`) |
+| Apple M3 (`arm64`, 4 threads) | `17,6–19,8 MiB` | `1,6 µs` (`600 mil docs/s`) | `24,6 µs` (`40 mil docs/s`) | `1,16 milhão docs/s` | — |
+| Windows Server 2025, AMD EPYC 7763 (`x86_64`, 2 threads) | `17,9 MiB` | `6,7 µs` (`149 mil docs/s`) | `44,1 µs` (`21 mil docs/s`) | `330 mil docs/s` | `2,5 µs` (`388 mil consultas/s`) |
 
-## Interfaces
+### Tatuí-1 (proteção de dados pessoais, 4 threads em Apple Silicon)
 
-- **CLI (`atlantico`):** `info`, `embed` (`--route`, `--max-len`, `--threads`) e `serve`.
-- **HTTP/1.1 Keep-Alive (compatível com OpenAI, modelos densos como `Pititinga-1`):** `GET /health`, `GET /v1/models`, `POST /v1/embeddings` (`input`, `encoding_format: "float" | "base64"`).
-- **C ABI v1 (`include/atlantico.h`):** biblioteca compartilhada e estática (`libatlantico.{so,dylib}` / `atlantico.dll`), autodetecção do formato do modelo, `atlantico_embed_sparse` (`ATLANTICO_MODE_STATIC_SPARSE = 3`) e `atlantico_embed_batch` com escrita direta nos buffers do chamador.
-- **SDK Python `ctypes` (`python/atlantico.py`):** somente biblioteca padrão do Python, expondo `embed_sparse`, `embed` e `embed_one`.
+| tipo de entrada | tempo típico (mediana) | 95% dos casos até | velocidade média |
+|---|---:|---:|---:|
+| Mensagens curtas de aplicativo (português e espanhol) | `21–22 ms` | `34–36 ms` | `43–44 msgs/s` |
+| Documentos completos (português e espanhol) | `39–41 ms` | `179–662 ms` | `8–17 docs/s` |
 
-Exemplo de servidor HTTP com `Pititinga-1`:
+## Formas de integração
+
+- **Linha de comando (`atlantico`):** comandos `info`, `embed` e `serve`.
+- **Servidor HTTP local (compatível com a API de embeddings da OpenAI, para modelos como o Pititinga-1):** rotas `GET /health`, `GET /v1/models` e `POST /v1/embeddings`.
+- **Biblioteca C (`include/atlantico.h`):** biblioteca compartilhada e estática (`libatlantico.{so,dylib}` / `atlantico.dll`), retrocompatível em toda a linha `v0.1.0`:
+  - Embeddings e busca: `atlantico_load_ex`, `atlantico_embed_sparse`, `atlantico_embed_batch`.
+  - Proteção de dados pessoais (Tatuí-1): `atlantico_redact_load`, `atlantico_redact_free`, `atlantico_redact_json`, `atlantico_redact_det_json`, `atlantico_redact_weight_bytes`, `atlantico_redact_tokenize`, `atlantico_redact_forward`.
+- **Python (`python/atlantico.py`):** sem dependências externas, expondo `AtlanticoModel` e `AtlanticoRedactModel`.
+- **Navegador via WebAssembly (`src/wasm.rs`):** arquivo único autocontido (`497,6 KiB` bruto / `200,9 KiB` compactado em gzip, zero dependências externas e `18` funções exportadas) capaz de rodar Amborê-1, Pititinga-1 e Tatuí-1 localmente no navegador com resultado idêntico ao binário nativo.
+
+Exemplo de servidor HTTP local com o Pititinga-1:
 
 ```bash
 ./atlantico serve --port 8080 --embed-model ./pititinga-1
@@ -74,25 +103,31 @@ curl -s http://127.0.0.1:8080/v1/embeddings \
   -d '{"input":["O IBGE calcula o IPCA em 12 meses."],"encoding_format":"base64"}'
 ```
 
-## Build a partir do código-fonte
+## Compilar a partir do código-fonte
 
 ```bash
+# Binário nativo (linha de comando + biblioteca C)
 cargo build --release --bin atlantico --lib
+
+# Módulo WebAssembly para navegador (com instruções vetoriais SIMD)
+RUSTFLAGS="-C target-feature=+simd128" cargo build \
+  --target wasm32-unknown-unknown --profile wasm-release --lib
 ```
 
-## Plataformas validadas no CI
+## Sistemas validados
 
-- **macOS `arm64`** (Apple Silicon `NEON`/`dotprod`/`i8mm`)
-- **Linux `x86_64`** (`AVX2`/`FMA`)
-- **Windows `x86_64`** (MSVC, `AVX2`/`FMA`, `atlantico.dll`)
+- **macOS (`arm64` / Apple Silicon)**
+- **Linux (`x86_64`)**
+- **Windows (`x86_64`, Visual Studio MSVC)**
 
-Notas para binários pré-compilados de release:
+Notas para quem baixa os binários pré-compilados:
 
-- **macOS:** sem assinatura Apple Developer, libere a quarentena após baixar com `xattr -dr com.apple.quarantine ./atlantico ./libatlantico.dylib`.
-- **Linux `x86_64`:** compilado em Ubuntu 22.04 (`glibc >= 2.35`, compatível com Ubuntu 22.04+, Debian 12+ e RHEL 9+). CPUs sem `AVX2`/`FMA` caem automaticamente para o caminho escalar.
+- **macOS:** como o binário ainda não tem assinatura Apple Developer, libere a execução com `xattr -dr com.apple.quarantine ./atlantico ./libatlantico.dylib`.
+- **Linux:** compilado em Ubuntu 22.04 (`glibc >= 2.35`, compatível com Ubuntu 22.04+, Debian 12+ e RHEL 9+). Máquinas sem instruções vetoriais modernas usam automaticamente o caminho padrão em CPU.
 
 ## Licença e atribuição
 
-Distribuído sob licença **Apache 2.0**. Texto integral em `LICENSE-RUNTIME`; avisos de terceiros em `NOTICE` e `licenses/`.
+Distribuído sob licença **Apache 2.0**. Texto completo em `LICENSE-RUNTIME`; avisos de terceiros em `NOTICE` e `licenses/`.
 
-O suporte ao formato esparso estático CSR sem estatísticas de corpus (`static-sparse-v1`) segue a formulação introduzida pelo projeto `Model2Vec` / `shimmer` da [MinishLab](https://github.com/MinishLab/model2vec) (licença MIT), reimplementada em Rust no runtime `Atlântico`.
+- O suporte à busca esparsa estática sem estatísticas de corpus segue a abordagem introduzida pelo projeto `Model2Vec` / `shimmer` da [MinishLab](https://github.com/MinishLab/model2vec) (licença MIT), reimplementada em Rust no Atlântico.
+- O suporte ao Tatuí-1 executa uma arquitetura encoder baseada em `jhu-clsp/mmBERT-small` (licença Apache 2.0), combinada com camada sequencial de rotulagem e validadores determinísticos latino-americanos implementados nativamente em Rust e WebAssembly.
