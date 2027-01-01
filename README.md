@@ -88,7 +88,7 @@ with AtlanticoRedactModel("./tatui-1-pii") as model:
 
 - **Linha de comando (`atlantico`):** comandos `info`, `embed` e `serve`.
 - **Servidor HTTP local (compatível com a API de embeddings da OpenAI, para modelos como o Pititinga-1):** rotas `GET /health`, `GET /v1/models` e `POST /v1/embeddings`.
-- **Biblioteca C (`include/atlantico.h`):** biblioteca compartilhada e estática (`libatlantico.{so,dylib}` / `atlantico.dll`), retrocompatível em toda a linha `v0.1.0`:
+- **Biblioteca C (`include/atlantico.h`):** biblioteca compartilhada e estática (`libatlantico.{so,dylib}` / `atlantico.dll`), retrocompatível em toda a linha `v0.1.x`:
   - Embeddings e busca: `atlantico_load_ex`, `atlantico_embed_sparse`, `atlantico_embed_batch`.
   - Proteção de dados pessoais (Tatuí-1): `atlantico_redact_load`, `atlantico_redact_free`, `atlantico_redact_json`, `atlantico_redact_det_json`, `atlantico_redact_weight_bytes`, `atlantico_redact_tokenize`, `atlantico_redact_forward`.
 - **Python (`python/atlantico.py`):** sem dependências externas, expondo `AtlanticoModel` e `AtlanticoRedactModel`.

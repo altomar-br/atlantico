@@ -1,9 +1,9 @@
 # Histórico de atualizações — Atlântico
 
 Este arquivo registra todas as mudanças relevantes feitas no motor **Atlântico**.
-O pacote permanece na linha **`0.1.0`** mantendo **compatibilidade total** com todas as funções já existentes na biblioteca C, no Python e na linha de comando.
+As atualizações na linha **`0.1.x`** mantêm **compatibilidade total** com todas as funções já existentes na biblioteca C, no Python e na linha de comando.
 
-## Atualizações incrementais após `v0.1.0`
+## `v0.1.1` — 2027-01-01
 
 ### Novidades
 
