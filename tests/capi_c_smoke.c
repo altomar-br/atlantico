@@ -39,6 +39,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "esperado ATLANTICO_ERR_NULL em embed_sparse\n");
         return 1;
     }
+    {
+        const char *sample = "CPF 529.982.247-25";
+        size_t need = 0;
+        int32_t rc_probe = atlantico_redact_det_json(sample, 0, 7, NULL, 0, NULL, 0, &need);
+        if (rc_probe != ATLANTICO_ERR_BUFFER_TOO_SMALL || need == 0) {
+            fprintf(stderr, "probe redact_det_json falhou: rc=%d need=%zu err=%s\n",
+                    rc_probe, need, atlantico_last_error());
+            return 1;
+        }
+        uint8_t *rbuf = (uint8_t *)malloc(need);
+        if (!rbuf) {
+            return 1;
+        }
+        size_t got = 0;
+        int32_t rc_det = atlantico_redact_det_json(sample, 0, 7, NULL, 0, rbuf, need, &got);
+        free(rbuf);
+        if (rc_det != ATLANTICO_OK || got != need) {
+            fprintf(stderr, "redact_det_json falhou: rc=%d got=%zu err=%s\n",
+                    rc_det, got, atlantico_last_error());
+            return 1;
+        }
+    }
 
     if (argc < 2) {
         printf("[capi_c_smoke] ABI v%u OK (sem modelo passado)\n", atlantico_abi_version());

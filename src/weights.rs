@@ -439,6 +439,100 @@ impl Q8Matrix {
         }
     }
 
+    /// Empacota blocos de 32 pesos `i8` ja quantizados (com escala FP16 por bloco)
+    /// no layout otimo da CPU (`Packed4I8mm` em M2+/Graviton4, `Packed4` em x86_64/M1).
+    pub fn from_blocks_i8_packed(
+        rm_quants: &[i8],
+        rm_scales_f16: &[u16],
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        Self::from_blocks_i8_with_layout(
+            rm_quants,
+            rm_scales_f16,
+            rows,
+            cols,
+            preferred_q8_layout(rows),
+        )
+    }
+
+    pub fn from_blocks_i8_with_layout(
+        rm_quants: &[i8],
+        rm_scales_f16: &[u16],
+        rows: usize,
+        cols: usize,
+        layout: Q8Layout,
+    ) -> Self {
+        assert_eq!(rm_quants.len(), rows * cols);
+        assert!(
+            cols.is_multiple_of(Q8_BLOCK),
+            "Q8_0 exige cols multiplo de {Q8_BLOCK} (recebido {cols})"
+        );
+        let bpr = cols / Q8_BLOCK;
+        assert_eq!(rm_scales_f16.len(), rows * bpr);
+        let layout = if !rows.is_multiple_of(4) {
+            Q8Layout::RowMajor
+        } else {
+            layout
+        };
+
+        match layout {
+            Q8Layout::RowMajor => {
+                let quants = rm_quants.to_vec();
+                let neg_block_sums = compute_neg_block_sums(&quants, layout);
+                Self {
+                    rows,
+                    cols,
+                    blocks_per_row: bpr,
+                    layout,
+                    scales: rm_scales_f16.to_vec(),
+                    row_scales: None,
+                    quants,
+                    neg_block_sums,
+                }
+            }
+            Q8Layout::Packed4 | Q8Layout::Packed4I8mm => {
+                let mut scales = Vec::with_capacity(rm_scales_f16.len());
+                let mut quants = Vec::with_capacity(rm_quants.len());
+                for p in 0..(rows / 4) {
+                    let r0 = p * 4;
+                    for b in 0..bpr {
+                        for ri in 0..4 {
+                            scales.push(rm_scales_f16[(r0 + ri) * bpr + b]);
+                        }
+                        if layout == Q8Layout::Packed4 {
+                            for ri in 0..4 {
+                                let off = (r0 + ri) * cols + b * Q8_BLOCK;
+                                quants.extend_from_slice(&rm_quants[off..off + Q8_BLOCK]);
+                            }
+                        } else {
+                            for s in 0..4 {
+                                let k0 = b * Q8_BLOCK + s * 8;
+                                for pair in [0usize, 2] {
+                                    let a = (r0 + pair) * cols + k0;
+                                    let c = (r0 + pair + 1) * cols + k0;
+                                    quants.extend_from_slice(&rm_quants[a..a + 8]);
+                                    quants.extend_from_slice(&rm_quants[c..c + 8]);
+                                }
+                            }
+                        }
+                    }
+                }
+                let neg_block_sums = compute_neg_block_sums(&quants, layout);
+                Self {
+                    rows,
+                    cols,
+                    blocks_per_row: bpr,
+                    layout,
+                    scales,
+                    row_scales: None,
+                    quants,
+                    neg_block_sums,
+                }
+            }
+        }
+    }
+
     /// Quantiza em layout `RowMajor` (ideal para lookup de embeddings e matrizes genericas).
     pub fn from_f32(src: &[f32], rows: usize, cols: usize) -> Self {
         Self::from_f32_with_layout(src, rows, cols, Q8Layout::RowMajor)

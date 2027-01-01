@@ -756,6 +756,316 @@ pub unsafe extern "C" fn atlantico_rerank(
     res.unwrap_or_else(|_| fail(ATLANTICO_ERR_PANIC, "panic interno em atlantico_rerank"))
 }
 
+unsafe fn read_u32s<'a>(
+    ptr: *const u32,
+    len: usize,
+    name: &str,
+) -> Result<&'a [u32], (i32, String)> {
+    if ptr.is_null() {
+        return Err((ATLANTICO_ERR_NULL, format!("ponteiro `{name}` nulo")));
+    }
+    if len == 0 {
+        return Err((ATLANTICO_ERR_INVALID_ARG, format!("`{name}` vazio")));
+    }
+    Ok(std::slice::from_raw_parts(ptr, len))
+}
+
+/// Executa redacao deterministica + reconciliacao opcional com spans neurais
+/// e grava o JSON `atlantico-redact/1.0` (UTF-8, sem NUL final) em `out_buf`.
+///
+/// Convencao de sonda: passe `out_cap = 0` e `out_buf = NULL` para obter `out_len` exato
+/// com retorno `ATLANTICO_ERR_BUFFER_TOO_SMALL`.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_det_json(
+    text: *const c_char,
+    profile: u32,
+    regions: u32,
+    neural_spans_json: *const c_char,
+    include_unmasked: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<i32, (i32, String)> {
+            let texto = read_c_str(text, "text")?;
+            let perfil = crate::redact::Perfil::from_u32(profile)
+                .map_err(|e| (ATLANTICO_ERR_INVALID_ARG, e))?;
+            let neurais = if neural_spans_json.is_null() {
+                Vec::new()
+            } else {
+                let raw = read_c_str(neural_spans_json, "neural_spans_json")?;
+                crate::redact::parsear_neurais_json(raw)
+                    .map_err(|e| (ATLANTICO_ERR_INVALID_ARG, e))?
+            };
+            let saida =
+                crate::redact::redigir(texto, perfil, regions, neurais, include_unmasked != 0);
+            let json_str = crate::redact::serializar_json(&saida);
+            let bytes = json_str.as_bytes();
+            if !out_len.is_null() {
+                *out_len = bytes.len();
+            }
+            if out_cap < bytes.len() {
+                return Err((
+                    ATLANTICO_ERR_BUFFER_TOO_SMALL,
+                    format!(
+                        "buffer insuficiente: necessario {} > cap {}",
+                        bytes.len(),
+                        out_cap
+                    ),
+                ));
+            }
+            if !bytes.is_empty() {
+                if out_buf.is_null() {
+                    return Err((ATLANTICO_ERR_NULL, "ponteiro `out_buf` nulo".to_string()));
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+            }
+            Ok(ATLANTICO_OK)
+        },
+    ));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err((code, msg))) => fail(code, &msg),
+        Err(_) => fail(
+            ATLANTICO_ERR_PANIC,
+            "panic interno em atlantico_redact_det_json",
+        ),
+    }
+}
+
+/// Handle opaco de um modelo de redacao PII (`pii-modernbert-crf-v1`, ex.: Tatui-1).
+pub struct AtlanticoRedactHandle {
+    model: crate::redact::RedactModel,
+}
+
+/// Carrega um pacote de redacao PII (`atlantico.json`, `tokenizer.json`,
+/// `model.safetensors` em `f32`, `q8_0` ou `q4_0`). `threads == 0` usa todos os nucleos.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_load(
+    model_dir: *const c_char,
+    threads: u32,
+) -> *mut AtlanticoRedactHandle {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir_s = match read_c_str(model_dir, "model_dir") {
+            Ok(s) => s,
+            Err((_, msg)) => {
+                set_last_error(&msg);
+                return std::ptr::null_mut();
+            }
+        };
+        match crate::redact::RedactModel::load(Path::new(dir_s), threads as usize) {
+            Ok(model) => Box::into_raw(Box::new(AtlanticoRedactHandle { model })),
+            Err(e) => {
+                set_last_error(&e);
+                std::ptr::null_mut()
+            }
+        }
+    }));
+    match res {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("panic interno em atlantico_redact_load");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Libera um handle retornado por `atlantico_redact_load`.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_free(handle: *mut AtlanticoRedactHandle) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Box::from_raw(handle));
+        }));
+    }
+}
+
+/// Retorna o tamanho em bytes ocupado pelos pesos do modelo de redacao em memoria.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_weight_bytes(
+    handle: *const AtlanticoRedactHandle,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    (*handle).model.weight_bytes()
+}
+
+/// Executa a pilha completa de redacao PII (tokenizer BPE + ModernBERT + CRF +
+/// validadores deterministicos Rust + reconciliacao) e grava JSON `atlantico-redact/1.0`.
+/// `use_calibration`: `1` aplica calibracao (`strict`/`balanced`), `0` usa `raw` (`T=1, bias=0`).
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_json(
+    handle: *const AtlanticoRedactHandle,
+    text: *const c_char,
+    profile: u32,
+    regions: u32,
+    include_unmasked: u32,
+    use_calibration: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<i32, (i32, String)> {
+            if handle.is_null() {
+                return Err((ATLANTICO_ERR_NULL, "handle redact nulo".to_string()));
+            }
+            let texto = read_c_str(text, "text")?;
+            let perfil = crate::redact::Perfil::from_u32(profile)
+                .map_err(|e| (ATLANTICO_ERR_INVALID_ARG, e))?;
+            let saida = (*handle)
+                .model
+                .redigir_completo(
+                    texto,
+                    perfil,
+                    regions,
+                    include_unmasked != 0,
+                    use_calibration != 0,
+                )
+                .map_err(|e| (ATLANTICO_ERR_RUNTIME, e))?;
+            let json_str = crate::redact::serializar_json(&saida);
+            let bytes = json_str.as_bytes();
+            if !out_len.is_null() {
+                *out_len = bytes.len();
+            }
+            if out_cap < bytes.len() {
+                return Err((
+                    ATLANTICO_ERR_BUFFER_TOO_SMALL,
+                    format!(
+                        "buffer insuficiente: necessario {} > cap {}",
+                        bytes.len(),
+                        out_cap
+                    ),
+                ));
+            }
+            if !bytes.is_empty() {
+                if out_buf.is_null() {
+                    return Err((ATLANTICO_ERR_NULL, "ponteiro `out_buf` nulo".to_string()));
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+            }
+            Ok(ATLANTICO_OK)
+        },
+    ));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err((code, msg))) => fail(code, &msg),
+        Err(_) => fail(
+            ATLANTICO_ERR_PANIC,
+            "panic interno em atlantico_redact_json",
+        ),
+    }
+}
+
+/// Diagnostico/paridade: tokeniza `text` (sem `<bos>`/`<eos>`) e escreve `(ids, byte_starts, byte_ends)`.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_tokenize(
+    handle: *const AtlanticoRedactHandle,
+    text: *const c_char,
+    out_ids: *mut u32,
+    out_starts: *mut usize,
+    out_ends: *mut usize,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<i32, (i32, String)> {
+            if handle.is_null() {
+                return Err((ATLANTICO_ERR_NULL, "handle redact nulo".to_string()));
+            }
+            let texto = read_c_str(text, "text")?;
+            let (ids, offs) = (*handle).model.tokenizer.encode_with_byte_offsets(texto);
+            if !out_len.is_null() {
+                *out_len = ids.len();
+            }
+            if out_cap < ids.len() {
+                return Err((
+                    ATLANTICO_ERR_BUFFER_TOO_SMALL,
+                    format!("cap {} < {}", out_cap, ids.len()),
+                ));
+            }
+            if !ids.is_empty() {
+                if out_ids.is_null() || out_starts.is_null() || out_ends.is_null() {
+                    return Err((ATLANTICO_ERR_NULL, "buffer de saida nulo".to_string()));
+                }
+                std::ptr::copy_nonoverlapping(ids.as_ptr(), out_ids, ids.len());
+                for (i, &(a, b)) in offs.iter().enumerate() {
+                    *out_starts.add(i) = a;
+                    *out_ends.add(i) = b;
+                }
+            }
+            Ok(ATLANTICO_OK)
+        },
+    ));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err((code, msg))) => fail(code, &msg),
+        Err(_) => fail(
+            ATLANTICO_ERR_PANIC,
+            "panic interno em atlantico_redact_tokenize",
+        ),
+    }
+}
+
+/// Diagnostico/paridade: executa forward sobre `input_ids` (ja com `<bos>`/`<eos>`)
+/// e escreve as emissoes brutas `[L * num_tags]` em `out_emissions`.
+#[no_mangle]
+pub unsafe extern "C" fn atlantico_redact_forward(
+    handle: *const AtlanticoRedactHandle,
+    input_ids: *const u32,
+    seq_len: usize,
+    out_emissions: *mut f32,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    clear_last_error();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<i32, (i32, String)> {
+            if handle.is_null() {
+                return Err((ATLANTICO_ERR_NULL, "handle redact nulo".to_string()));
+            }
+            let ids = read_u32s(input_ids, seq_len, "input_ids")?;
+            let em = (*handle)
+                .model
+                .forward_emissions(ids)
+                .map_err(|e| (ATLANTICO_ERR_RUNTIME, e))?;
+            if !out_len.is_null() {
+                *out_len = em.len();
+            }
+            if out_cap < em.len() {
+                return Err((
+                    ATLANTICO_ERR_BUFFER_TOO_SMALL,
+                    format!("cap {} < {}", out_cap, em.len()),
+                ));
+            }
+            if !em.is_empty() {
+                if out_emissions.is_null() {
+                    return Err((
+                        ATLANTICO_ERR_NULL,
+                        "ponteiro `out_emissions` nulo".to_string(),
+                    ));
+                }
+                std::ptr::copy_nonoverlapping(em.as_ptr(), out_emissions, em.len());
+            }
+            Ok(ATLANTICO_OK)
+        },
+    ));
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err((code, msg))) => fail(code, &msg),
+        Err(_) => fail(
+            ATLANTICO_ERR_PANIC,
+            "panic interno em atlantico_redact_forward",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

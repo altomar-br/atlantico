@@ -10,6 +10,58 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Redacao PII deterministica + reconciliacao opcional com spans neurais.
+ * - profile: 0=strict, 1=balanced.
+ * - regions: bitmask (1=GLOBAL, 2=BR, 4=ES_LATAM; 7=LATAM).
+ * - neural_spans_json: NULL ou array JSON [{"rotulo","inicio_byte","fim_byte","confianca"}].
+ * - include_unmasked: 0 ou 1 (inclui ORG auxiliar sem mascarar).
+ * - Sonda com out_cap=0 preenche *out_len e retorna ATLANTICO_ERR_BUFFER_TOO_SMALL.
+ */
+int32_t atlantico_redact_det_json(
+    const char *text,
+    uint32_t profile,
+    uint32_t regions,
+    const char *neural_spans_json,
+    uint32_t include_unmasked,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+typedef struct AtlanticoRedactHandle atlantico_redact_t;
+
+atlantico_redact_t *atlantico_redact_load(const char *model_dir, uint32_t threads);
+void atlantico_redact_free(atlantico_redact_t *handle);
+size_t atlantico_redact_weight_bytes(const atlantico_redact_t *handle);
+int32_t atlantico_redact_json(
+    const atlantico_redact_t *handle,
+    const char *text,
+    uint32_t profile,
+    uint32_t regions,
+    uint32_t include_unmasked,
+    uint32_t use_calibration,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t atlantico_redact_tokenize(
+    const atlantico_redact_t *handle,
+    const char *text,
+    uint32_t *out_ids,
+    size_t *out_starts,
+    size_t *out_ends,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t atlantico_redact_forward(
+    const atlantico_redact_t *handle,
+    const uint32_t *input_ids,
+    size_t seq_len,
+    float *out_emissions,
+    size_t out_cap,
+    size_t *out_len
+);
+
 #ifdef __cplusplus
 extern "C" {
 #endif

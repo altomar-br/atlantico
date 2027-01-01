@@ -365,3 +365,185 @@ pub unsafe extern "C" fn embed_dense(
     }
     dim as i32
 }
+
+/// Redacao PII em WebAssembly (`atlantico-redact/1.0`):
+/// retorna tamanho em bytes do JSON gravado em `out_ptr`,
+/// `-2` se `out_cap` for insuficiente (consulte `redact_last_out_len()`), ou `-1` em erro.
+static REDACT_LAST_LEN: Mutex<usize> = Mutex::new(0);
+
+#[no_mangle]
+pub extern "C" fn redact_last_out_len() -> usize {
+    REDACT_LAST_LEN.lock().map(|v| *v).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn redact_det_json(
+    text_ptr: *const u8,
+    text_len: usize,
+    profile: u32,
+    regions: u32,
+    neural_ptr: *const u8,
+    neural_len: usize,
+    include_unmasked: u32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    clear_error();
+    let text = match unsafe { read_str(text_ptr, text_len, "text") } {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    let perfil = match crate::redact::Perfil::from_u32(profile) {
+        Ok(p) => p,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    let neurais = if neural_len == 0 || neural_ptr.is_null() {
+        Vec::new()
+    } else {
+        match unsafe { read_str(neural_ptr, neural_len, "neural_spans_json") }
+            .and_then(crate::redact::parsear_neurais_json)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                set_error(e);
+                return ERR_GENERAL;
+            }
+        }
+    };
+    let saida = crate::redact::redigir(text, perfil, regions, neurais, include_unmasked != 0);
+    let json_str = crate::redact::serializar_json(&saida);
+    let bytes = json_str.as_bytes();
+    if let Ok(mut slot) = REDACT_LAST_LEN.lock() {
+        *slot = bytes.len();
+    }
+    if out_cap < bytes.len() {
+        set_error(format!(
+            "redact_det_json: buffer insuficiente ({} > {})",
+            bytes.len(),
+            out_cap
+        ));
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    let out = match unsafe { write_slice_mut(out_ptr, bytes.len(), "out") } {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    out.copy_from_slice(bytes);
+    bytes.len() as i32
+}
+
+/// Carrega um modelo neural de redacao PII (`atlantico.json`, `tokenizer.json`,
+/// `model.safetensors`, ex.: Tatui-1) a partir de buffers em memoria linear WASM.
+/// Retorna handle opaco nao-nulo em sucesso ou `0` em erro.
+#[no_mangle]
+pub unsafe extern "C" fn load_redact(
+    cfg_ptr: *const u8,
+    cfg_len: usize,
+    tok_ptr: *const u8,
+    tok_len: usize,
+    weights_ptr: *const u8,
+    weights_len: usize,
+) -> usize {
+    clear_error();
+    let res = (|| -> Result<crate::redact::RedactModel, String> {
+        let cfg = unsafe { read_str(cfg_ptr, cfg_len, "cfg")? };
+        let tok = unsafe { read_str(tok_ptr, tok_len, "tokenizer")? };
+        let weights = unsafe { read_bytes(weights_ptr, weights_len, "weights")? };
+        crate::redact::RedactModel::from_bytes(cfg, tok, weights, 1)
+    })();
+    match res {
+        Ok(model) => Box::into_raw(Box::new(model)) as usize,
+        Err(e) => {
+            set_error(e);
+            0
+        }
+    }
+}
+
+/// Libera um modelo criado por `load_redact`.
+#[no_mangle]
+pub unsafe extern "C" fn free_redact(handle: usize) {
+    if handle != 0 {
+        unsafe { drop(Box::from_raw(handle as *mut crate::redact::RedactModel)) };
+    }
+}
+
+/// Executa a pilha completa de redacao PII (tokenizer + ModernBERT + CRF +
+/// validadores deterministicos + reconciliacao) em WebAssembly e grava JSON `atlantico-redact/1.0`.
+#[no_mangle]
+pub unsafe extern "C" fn redact_json(
+    handle: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    profile: u32,
+    regions: u32,
+    include_unmasked: u32,
+    use_calibration: u32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    clear_error();
+    if handle == 0 {
+        set_error("redact_json: handle nulo");
+        return ERR_GENERAL;
+    }
+    let model = unsafe { &*(handle as *const crate::redact::RedactModel) };
+    let text = match unsafe { read_str(text_ptr, text_len, "text") } {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    let perfil = match crate::redact::Perfil::from_u32(profile) {
+        Ok(p) => p,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    let saida = match model.redigir_completo(
+        text,
+        perfil,
+        regions,
+        include_unmasked != 0,
+        use_calibration != 0,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    let json_str = crate::redact::serializar_json(&saida);
+    let bytes = json_str.as_bytes();
+    if let Ok(mut slot) = REDACT_LAST_LEN.lock() {
+        *slot = bytes.len();
+    }
+    if out_cap < bytes.len() {
+        set_error(format!(
+            "redact_json: buffer insuficiente ({} > {})",
+            bytes.len(),
+            out_cap
+        ));
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    let out = match unsafe { write_slice_mut(out_ptr, bytes.len(), "out") } {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ERR_GENERAL;
+        }
+    };
+    out.copy_from_slice(bytes);
+    bytes.len() as i32
+}

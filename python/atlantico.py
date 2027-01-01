@@ -7,6 +7,7 @@ e expoe embeddings esparsos (`static-sparse`), embeddings densos (`mean + L2`) e
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -533,6 +534,129 @@ class AtlanticoModel:
         return results
 
 
+REGION_GLOBAL = 1 << 0
+REGION_BR = 1 << 1
+REGION_ES_LATAM = 1 << 2
+REGION_LATAM = REGION_GLOBAL | REGION_BR | REGION_ES_LATAM
+
+REDACT_PROFILE_MAP: dict[str, int] = {"strict": 0, "balanced": 1}
+
+
+class AtlanticoRedactModel:
+    """Wrapper fino sobre `atlantico_redact_t` para modelos de redacao PII (ex.: Tatui-1)."""
+
+    def __init__(
+        self,
+        model_dir: str | os.PathLike[str],
+        threads: int = 0,
+        lib_path: str | os.PathLike[str] | None = None,
+    ) -> None:
+        if threads < 0:
+            raise AtlanticoError(f"threads deve ser >= 0 (recebido {threads})", ATLANTICO_ERR_INVALID_ARG)
+        self._lib_path = find_library(lib_path)
+        lib = ctypes.CDLL(os.fspath(self._lib_path))
+        lib.atlantico_last_error.restype = ctypes.c_char_p
+        lib.atlantico_last_error.argtypes = []
+        lib.atlantico_redact_load.restype = ctypes.c_void_p
+        lib.atlantico_redact_load.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+        lib.atlantico_redact_free.restype = None
+        lib.atlantico_redact_free.argtypes = [ctypes.c_void_p]
+        lib.atlantico_redact_weight_bytes.restype = ctypes.c_size_t
+        lib.atlantico_redact_weight_bytes.argtypes = [ctypes.c_void_p]
+        lib.atlantico_redact_json.restype = ctypes.c_int32
+        lib.atlantico_redact_json.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self._lib = lib
+        self._model_dir = Path(model_dir)
+        ptr = lib.atlantico_redact_load(os.fspath(self._model_dir).encode("utf-8"), ctypes.c_uint32(threads))
+        if not ptr:
+            raise AtlanticoError(_last_error(lib) or f"falha ao carregar {self._model_dir}", ATLANTICO_ERR_LOAD)
+        self._handle: int | None = int(ptr)
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        lib = getattr(self, "_lib", None)
+        if handle and lib is not None:
+            self._handle = None
+            lib.atlantico_redact_free(ctypes.c_void_p(handle))
+
+    def __enter__(self) -> AtlanticoRedactModel:
+        if not self._handle:
+            raise AtlanticoError("AtlanticoRedactModel ja foi fechado", ATLANTICO_ERR_NULL)
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def weight_bytes(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.atlantico_redact_weight_bytes(ctypes.c_void_p(self._handle)))
+
+    def redact(
+        self,
+        text: str,
+        *,
+        profile: str = "strict",
+        regions: int = REGION_LATAM,
+        include_unmasked: bool = False,
+        use_calibration: bool = True,
+    ) -> dict[str, Any]:
+        """Executa deteccao e mascaramento reversivel de PII e retorna JSON `atlantico-redact/1.0`."""
+        if not self._handle:
+            raise AtlanticoError("AtlanticoRedactModel ja foi fechado", ATLANTICO_ERR_NULL)
+        prof_key = profile.strip().lower()
+        if prof_key not in REDACT_PROFILE_MAP:
+            raise AtlanticoError(f"profile invalido: {profile!r} (use strict ou balanced)", ATLANTICO_ERR_INVALID_ARG)
+        tb = text.encode("utf-8")
+        out_len = ctypes.c_size_t(0)
+        rc = int(
+            self._lib.atlantico_redact_json(
+                ctypes.c_void_p(self._handle),
+                tb,
+                ctypes.c_uint32(REDACT_PROFILE_MAP[prof_key]),
+                ctypes.c_uint32(regions),
+                ctypes.c_uint32(1 if include_unmasked else 0),
+                ctypes.c_uint32(1 if use_calibration else 0),
+                None,
+                0,
+                ctypes.byref(out_len),
+            )
+        )
+        if rc not in (ATLANTICO_OK, ATLANTICO_ERR_BUFFER_TOO_SMALL):
+            raise AtlanticoError(_last_error(self._lib) or f"erro C ABI {rc}", rc)
+        cap = max(1, int(out_len.value))
+        buf = ctypes.create_string_buffer(cap)
+        rc2 = int(
+            self._lib.atlantico_redact_json(
+                ctypes.c_void_p(self._handle),
+                tb,
+                ctypes.c_uint32(REDACT_PROFILE_MAP[prof_key]),
+                ctypes.c_uint32(regions),
+                ctypes.c_uint32(1 if include_unmasked else 0),
+                ctypes.c_uint32(1 if use_calibration else 0),
+                ctypes.byref(buf),
+                cap,
+                ctypes.byref(out_len),
+            )
+        )
+        if rc2 != ATLANTICO_OK:
+            raise AtlanticoError(_last_error(self._lib) or f"erro C ABI {rc2}", rc2)
+        return json.loads(buf.raw[: int(out_len.value)].decode("utf-8"))
+
+
 __all__ = [
     "ABI_VERSION",
     "DEVICE_MAP",
@@ -548,5 +672,11 @@ __all__ = [
     "ATLANTICO_ERR_PANIC",
     "AtlanticoError",
     "AtlanticoModel",
+    "AtlanticoRedactModel",
+    "REDACT_PROFILE_MAP",
+    "REGION_LATAM",
+    "REGION_ES_LATAM",
+    "REGION_BR",
+    "REGION_GLOBAL",
     "find_library",
 ]

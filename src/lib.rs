@@ -12,6 +12,7 @@ pub mod model;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ops;
 pub mod pretok;
+pub mod redact;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]
