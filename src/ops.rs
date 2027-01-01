@@ -2331,11 +2331,7 @@ unsafe fn gemm_q8_avx512_vnni_packed4(
 
         let mut r = 0;
         while r + 3 <= m {
-            let (xq0, xq1, xq2) = (
-                xqp.add(r * k),
-                xqp.add((r + 1) * k),
-                xqp.add((r + 2) * k),
-            );
+            let (xq0, xq1, xq2) = (xqp.add(r * k), xqp.add((r + 1) * k), xqp.add((r + 2) * k));
             let (xs0, xs1, xs2) = (
                 xsp.add(r * bpr),
                 xsp.add((r + 1) * bpr),
@@ -4695,10 +4691,22 @@ unsafe fn pv_4x_avx2(
         );
         while c + 8 <= hd {
             let v = _mm256_loadu_ps(vh.add(c));
-            _mm256_storeu_ps(a0.add(c), _mm256_fmadd_ps(v, p0, _mm256_loadu_ps(a0.add(c))));
-            _mm256_storeu_ps(a1.add(c), _mm256_fmadd_ps(v, p1, _mm256_loadu_ps(a1.add(c))));
-            _mm256_storeu_ps(a2.add(c), _mm256_fmadd_ps(v, p2, _mm256_loadu_ps(a2.add(c))));
-            _mm256_storeu_ps(a3.add(c), _mm256_fmadd_ps(v, p3, _mm256_loadu_ps(a3.add(c))));
+            _mm256_storeu_ps(
+                a0.add(c),
+                _mm256_fmadd_ps(v, p0, _mm256_loadu_ps(a0.add(c))),
+            );
+            _mm256_storeu_ps(
+                a1.add(c),
+                _mm256_fmadd_ps(v, p1, _mm256_loadu_ps(a1.add(c))),
+            );
+            _mm256_storeu_ps(
+                a2.add(c),
+                _mm256_fmadd_ps(v, p2, _mm256_loadu_ps(a2.add(c))),
+            );
+            _mm256_storeu_ps(
+                a3.add(c),
+                _mm256_fmadd_ps(v, p3, _mm256_loadu_ps(a3.add(c))),
+            );
             c += 8;
         }
     } else {
@@ -4706,7 +4714,10 @@ unsafe fn pv_4x_avx2(
             let v = _mm256_loadu_ps(vh.add(c));
             for (ri, &p) in ps.iter().enumerate().take(nr) {
                 let ap = acc[ri].as_mut_ptr().add(c);
-                _mm256_storeu_ps(ap, _mm256_fmadd_ps(v, _mm256_set1_ps(p), _mm256_loadu_ps(ap)));
+                _mm256_storeu_ps(
+                    ap,
+                    _mm256_fmadd_ps(v, _mm256_set1_ps(p), _mm256_loadu_ps(ap)),
+                );
             }
             c += 8;
         }
@@ -5606,10 +5617,7 @@ mod tests {
                         .iter()
                         .zip(&want)
                         .fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-                    assert!(
-                        diff < 1e-3,
-                        "avx512_vnni_per_row ({m},{k},{n}) diff={diff}"
-                    );
+                    assert!(diff < 1e-3, "avx512_vnni_per_row ({m},{k},{n}) diff={diff}");
                 }
             }
         }
