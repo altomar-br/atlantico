@@ -13,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(CRATE_ROOT, "..");
 
-const WASM_PATH = path.join(
+const DEFAULT_WASM_PATH = path.join(
   CRATE_ROOT,
   "target/wasm32-unknown-unknown/wasm-release/atlantico.wasm",
 );
@@ -22,7 +22,8 @@ const PITITINGA_DIR = path.join(REPO_ROOT, "dist/pititinga-1");
 const SPARSE_FIXTURE = path.join(CRATE_ROOT, "tests/data/static_sparse_parity.jsonl");
 const DENSE_FIXTURE = path.join(CRATE_ROOT, "tests/data/static_parity.jsonl");
 
-const MAX_WASM_BYTES = 500 * 1024;
+const MAX_WASM_BYTES = 650 * 1024;
+const MAX_GZIP_BYTES = 260 * 1024;
 const REQUIRED_EXPORTS = [
   "memory",
   "alloc",
@@ -37,6 +38,11 @@ const REQUIRED_EXPORTS = [
   "free_dense",
   "dense_dim",
   "embed_dense",
+  "load_redact",
+  "free_redact",
+  "redact_json",
+  "redact_last_out_len",
+  "redact_det_json",
 ];
 
 function assert(cond, msg) {
@@ -236,11 +242,12 @@ function maxAbsDiff(a, b) {
 
 async function main() {
   const tStart = performance.now();
+  const wasmPath = parseArg("--wasm") || DEFAULT_WASM_PATH;
   const nativeRefPath = parseArg("--native-ref");
   const nativeRef = nativeRefPath ? JSON.parse(fs.readFileSync(nativeRefPath, "utf8")) : null;
 
-  assert(fs.existsSync(WASM_PATH), `binario nao encontrado: ${WASM_PATH}`);
-  const wasmBytes = fs.readFileSync(WASM_PATH);
+  assert(fs.existsSync(wasmPath), `binario nao encontrado: ${wasmPath}`);
+  const wasmBytes = fs.readFileSync(wasmPath);
   const gzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });
 
   const mod = new WebAssembly.Module(wasmBytes);
@@ -248,6 +255,7 @@ async function main() {
   const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
 
   assert(wasmBytes.length < MAX_WASM_BYTES, `tamanho ${wasmBytes.length} >= ${MAX_WASM_BYTES}`);
+  assert(gzipBytes.length < MAX_GZIP_BYTES, `gzip ${gzipBytes.length} >= ${MAX_GZIP_BYTES}`);
   assert(imports.length === 0, `imports inesperados: ${JSON.stringify(imports)}`);
   for (const name of REQUIRED_EXPORTS) {
     assert(exportsList.includes(name), `export obrigatorio ausente: ${name}`);
@@ -495,8 +503,8 @@ async function main() {
   console.log("");
   console.log("Atlantico WASM (wasm32-unknown-unknown + simd128) - Gate W1");
   console.log("----------------------------------------------------------------------------------");
-  console.log(`Binario .wasm : ${fmtBytes(wasmBytes.length)}  (limite < 500 KiB)`);
-  console.log(`Gzip nivel 9  : ${fmtBytes(gzipBytes.length)}`);
+  console.log(`Binario .wasm : ${fmtBytes(wasmBytes.length)}  (limite < 650 KiB)`);
+  console.log(`Gzip nivel 9  : ${fmtBytes(gzipBytes.length)}  (limite < 260 KiB)`);
   console.log(`Imports WASM  : ${imports.length} (modulo autocontido)`);
   console.log(`Exports WASM  : ${exportsList.length} (${exportsList.join(", ")})`);
   console.log(`Referencia    : ${nativeRef ? "fixture + nativo aarch64/x86_64" : "fixtures oficiais"}`);

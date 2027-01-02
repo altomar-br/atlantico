@@ -488,20 +488,136 @@ enum LinearMat {
     },
     #[cfg(not(target_arch = "wasm32"))]
     Q8Cpu(Q8Matrix),
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
     Q8Wasm {
         quants: Vec<i8>,
         scales: Vec<u16>,
         rows: usize,
         cols: usize,
     },
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
     Q4Wasm {
         packed: Vec<u8>,
         scales: Vec<u16>,
         rows: usize,
         cols: usize,
     },
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    Q8Wasm {
+        quants_p4: Vec<i8>,
+        scales_p4: Vec<f32>,
+        neg64_wsum_p4: Vec<i32>,
+        quants_tail: Vec<i8>,
+        scales_tail: Vec<u16>,
+        rows: usize,
+        cols: usize,
+    },
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    Q4Wasm {
+        // Nibbles unsigned [0..15] empacotados em paineis de 4 linhas:
+        // como w_u4 <= 15 <= 127 (bit 7 == 0), entra como operando `i7x16` enquanto
+        // a ativacao entra em 8 bits completos `i8 [-127..+127]` (exato ao CPU nativo!).
+        w_u4_p4: Vec<u8>,
+        scales_p4: Vec<f32>,
+        packed_tail: Vec<u8>,
+        scales_tail: Vec<u16>,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+fn pack_q4_relaxed_p4(packed: &[u8], scales: &[u16], rows: usize, cols: usize) -> LinearMat {
+    let bpr = cols / BLOCK_SIZE;
+    let half_cols = cols / 2;
+    let n_panels = rows / 4;
+    let rem = rows % 4;
+    let mut w_u4_p4 = vec![0u8; n_panels * bpr * 4 * BLOCK_SIZE];
+    let mut scales_p4 = vec![0.0f32; n_panels * bpr * 4];
+    for p in 0..n_panels {
+        let o0 = p * 4;
+        for b in 0..bpr {
+            let s_dst = (p * bpr + b) * 4;
+            let q_dst = (p * bpr + b) * (4 * BLOCK_SIZE);
+            for ri in 0..4 {
+                let o = o0 + ri;
+                scales_p4[s_dst + ri] = f16_to_f32_local(scales[o * bpr + b]);
+                let src = &packed[o * half_cols + b * (BLOCK_SIZE / 2)
+                    ..o * half_cols + (b + 1) * (BLOCK_SIZE / 2)];
+                let dst = &mut w_u4_p4[q_dst + ri * BLOCK_SIZE..q_dst + (ri + 1) * BLOCK_SIZE];
+                for (j, &byte) in src.iter().enumerate() {
+                    dst[2 * j] = byte & 0x0f;
+                    dst[2 * j + 1] = (byte >> 4) & 0x0f;
+                }
+            }
+        }
+    }
+    let packed_tail = if rem > 0 {
+        packed[(n_panels * 4) * half_cols..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let scales_tail = if rem > 0 {
+        scales[(n_panels * 4) * bpr..].to_vec()
+    } else {
+        Vec::new()
+    };
+    LinearMat::Q4Wasm {
+        w_u4_p4,
+        scales_p4,
+        packed_tail,
+        scales_tail,
+        rows,
+        cols,
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+fn pack_q8_relaxed_p4(quants: &[i8], scales: &[u16], rows: usize, cols: usize) -> LinearMat {
+    let bpr = cols / BLOCK_SIZE;
+    let n_panels = rows / 4;
+    let rem = rows % 4;
+    let mut quants_p4 = vec![0i8; n_panels * bpr * 4 * BLOCK_SIZE];
+    let mut scales_p4 = vec![0.0f32; n_panels * bpr * 4];
+    let mut neg64_wsum_p4 = vec![0i32; n_panels * bpr * 4];
+    for p in 0..n_panels {
+        let o0 = p * 4;
+        for b in 0..bpr {
+            let s_dst = (p * bpr + b) * 4;
+            let q_dst = (p * bpr + b) * (4 * BLOCK_SIZE);
+            for ri in 0..4 {
+                let o = o0 + ri;
+                scales_p4[s_dst + ri] = f16_to_f32_local(scales[o * bpr + b]);
+                let src = &quants[o * cols + b * BLOCK_SIZE..o * cols + (b + 1) * BLOCK_SIZE];
+                let dst = &mut quants_p4[q_dst + ri * BLOCK_SIZE..q_dst + (ri + 1) * BLOCK_SIZE];
+                dst.copy_from_slice(src);
+                let mut wsum = 0i32;
+                for &qv in src {
+                    wsum += i32::from(qv);
+                }
+                neg64_wsum_p4[s_dst + ri] = -64 * wsum;
+            }
+        }
+    }
+    let quants_tail = if rem > 0 {
+        quants[(n_panels * 4) * cols..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let scales_tail = if rem > 0 {
+        scales[(n_panels * 4) * bpr..].to_vec()
+    } else {
+        Vec::new()
+    };
+    LinearMat::Q8Wasm {
+        quants_p4,
+        scales_p4,
+        neg64_wsum_p4,
+        quants_tail,
+        scales_tail,
+        rows,
+        cols,
+    }
 }
 
 impl LinearMat {
@@ -528,7 +644,7 @@ impl LinearMat {
                         &quants, &scales, rows, cols,
                     )))
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
                 {
                     Ok(Self::Q8Wasm {
                         quants,
@@ -536,6 +652,10 @@ impl LinearMat {
                         rows,
                         cols,
                     })
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+                {
+                    Ok(pack_q8_relaxed_p4(&quants, &scales, rows, cols))
                 }
             }
             RedactWeightsDType::Q4_0 => {
@@ -555,7 +675,7 @@ impl LinearMat {
                         &quants, &scales, rows, cols,
                     )))
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
                 {
                     Ok(Self::Q4Wasm {
                         packed,
@@ -563,6 +683,10 @@ impl LinearMat {
                         rows,
                         cols,
                     })
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+                {
+                    Ok(pack_q4_relaxed_p4(&packed, &scales, rows, cols))
                 }
             }
         }
@@ -573,10 +697,33 @@ impl LinearMat {
             Self::F32 { data, .. } => data.len() * 4,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Q8Cpu(m) => m.quants.len() + m.scales.len() * 2 + m.neg_block_sums.len() * 2,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
             Self::Q8Wasm { quants, scales, .. } => quants.len() + scales.len() * 2,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
             Self::Q4Wasm { packed, scales, .. } => packed.len() + scales.len() * 2,
+            #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+            Self::Q8Wasm {
+                quants_p4,
+                scales_p4,
+                neg64_wsum_p4,
+                quants_tail,
+                scales_tail,
+                ..
+            } => {
+                quants_p4.len()
+                    + scales_p4.len() * 4
+                    + neg64_wsum_p4.len() * 4
+                    + quants_tail.len()
+                    + scales_tail.len() * 2
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+            Self::Q4Wasm {
+                w_u4_p4,
+                scales_p4,
+                packed_tail,
+                scales_tail,
+                ..
+            } => w_u4_p4.len() + scales_p4.len() * 4 + packed_tail.len() + scales_tail.len() * 2,
         }
     }
 }
@@ -620,6 +767,64 @@ fn gelu_exact(x: f32) -> f32 {
 fn layer_norm_no_bias_rows(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let h = w.len();
     let m = x.len() / h;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let inv_h = 1.0 / (h as f32);
+        let wp = w.as_ptr();
+        for r in 0..m {
+            let xr = unsafe { x.as_ptr().add(r * h) };
+            let or = unsafe { out.as_mut_ptr().add(r * h) };
+            let mut vs = f32x4_splat(0.0);
+            let mut j = 0usize;
+            while j + 4 <= h {
+                vs = f32x4_add(vs, unsafe { v128_load(xr.add(j) as *const v128) });
+                j += 4;
+            }
+            let mut sum = f32x4_extract_lane::<0>(vs)
+                + f32x4_extract_lane::<1>(vs)
+                + f32x4_extract_lane::<2>(vs)
+                + f32x4_extract_lane::<3>(vs);
+            while j < h {
+                sum += unsafe { *xr.add(j) };
+                j += 1;
+            }
+            let mean = sum * inv_h;
+            let vmean = f32x4_splat(mean);
+            let mut vv = f32x4_splat(0.0);
+            j = 0;
+            while j + 4 <= h {
+                let d = f32x4_sub(unsafe { v128_load(xr.add(j) as *const v128) }, vmean);
+                vv = f32x4_add(vv, f32x4_mul(d, d));
+                j += 4;
+            }
+            let mut var = f32x4_extract_lane::<0>(vv)
+                + f32x4_extract_lane::<1>(vv)
+                + f32x4_extract_lane::<2>(vv)
+                + f32x4_extract_lane::<3>(vv);
+            while j < h {
+                let d = unsafe { *xr.add(j) } - mean;
+                var += d * d;
+                j += 1;
+            }
+            let inv = 1.0 / (var * inv_h + eps).sqrt();
+            let vinv = f32x4_splat(inv);
+            j = 0;
+            while j + 4 <= h {
+                let xv = unsafe { v128_load(xr.add(j) as *const v128) };
+                let wv = unsafe { v128_load(wp.add(j) as *const v128) };
+                let y = f32x4_mul(f32x4_mul(f32x4_sub(xv, vmean), vinv), wv);
+                unsafe { v128_store(or.add(j) as *mut v128, y) };
+                j += 4;
+            }
+            while j < h {
+                unsafe { *or.add(j) = (*xr.add(j) - mean) * inv * *wp.add(j) };
+                j += 1;
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     for r in 0..m {
         let xr = &x[r * h..(r + 1) * h];
         let or = &mut out[r * h..(r + 1) * h];
@@ -640,8 +845,1373 @@ fn layer_norm_no_bias_rows(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+struct WasmLinearScratch {
+    w_panel_a: Vec<f32>,
+    w_panel_b: Vec<f32>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+struct WasmLinearScratch {
+    tile_u7: Vec<u8>,
+    tile_s: Vec<f32>,
+    tile_neg8_xsum: Vec<i32>,
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+struct WasmLinearScratch;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const WASM_MR_TILE: usize = 256;
+
 #[cfg(target_arch = "wasm32")]
-fn linear_wasm(x: &[f32], mat: &LinearMat, out: &mut [f32]) {
+impl WasmLinearScratch {
+    fn new(max_k: usize) -> Self {
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            let max_bpr = max_k / BLOCK_SIZE;
+            Self {
+                tile_u7: vec![0u8; WASM_MR_TILE * max_k],
+                tile_s: vec![0.0f32; WASM_MR_TILE * max_bpr],
+                tile_neg8_xsum: vec![0i32; WASM_MR_TILE * max_bpr],
+            }
+        }
+        #[cfg(all(target_feature = "simd128", not(target_feature = "relaxed-simd")))]
+        {
+            Self {
+                w_panel_a: vec![0.0f32; max_k * 4],
+                w_panel_b: vec![0.0f32; max_k * 4],
+            }
+        }
+        #[cfg(not(target_feature = "simd128"))]
+        {
+            let _ = max_k;
+            Self
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn fast_exp_f32x4_wasm(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let lo = f32x4_splat(-87.336_55);
+    let hi = f32x4_splat(88.376_26);
+    let underflow = f32x4_lt(x, lo);
+    let xc = f32x4_min(f32x4_max(x, lo), hi);
+    let kf = f32x4_nearest(f32x4_mul(xc, f32x4_splat(std::f32::consts::LOG2_E)));
+    let r = f32x4_sub(xc, f32x4_mul(kf, f32x4_splat(0.693_145_75)));
+    let r = f32x4_sub(r, f32x4_mul(kf, f32x4_splat(1.428_606_8e-6)));
+    let mut p = f32x4_add(
+        f32x4_splat(0.008_333_334),
+        f32x4_mul(r, f32x4_splat(0.001_388_889)),
+    );
+    p = f32x4_add(f32x4_splat(0.041_666_668), f32x4_mul(r, p));
+    p = f32x4_add(f32x4_splat(0.166_666_67), f32x4_mul(r, p));
+    p = f32x4_add(f32x4_splat(0.5), f32x4_mul(r, p));
+    p = f32x4_add(f32x4_splat(1.0), f32x4_mul(r, p));
+    p = f32x4_add(f32x4_splat(1.0), f32x4_mul(r, p));
+    let ki = i32x4_add(i32x4_trunc_sat_f32x4(kf), i32x4_splat(127));
+    let pow2 = i32x4_shl(ki, 23);
+    v128_bitselect(f32x4_splat(0.0), f32x4_mul(p, pow2), underflow)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn gelu_f32x4_wasm(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let z = f32x4_mul(x, f32x4_splat(std::f32::consts::FRAC_1_SQRT_2));
+    let a = f32x4_abs(z);
+    let denom = f32x4_add(f32x4_splat(1.0), f32x4_mul(a, f32x4_splat(0.327_591_1)));
+    let t = f32x4_div(f32x4_splat(1.0), denom);
+    let mut poly = f32x4_add(
+        f32x4_splat(-1.453_152_1),
+        f32x4_mul(t, f32x4_splat(1.061_405_4)),
+    );
+    poly = f32x4_add(f32x4_splat(1.421_413_8), f32x4_mul(t, poly));
+    poly = f32x4_add(f32x4_splat(-0.284_496_72), f32x4_mul(t, poly));
+    poly = f32x4_add(f32x4_splat(0.254_829_6), f32x4_mul(t, poly));
+    poly = f32x4_mul(poly, t);
+    let e = fast_exp_f32x4_wasm(f32x4_neg(f32x4_mul(a, a)));
+    let erf_abs = f32x4_sub(f32x4_splat(1.0), f32x4_mul(poly, e));
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let erf_v = v128_bitselect(z, erf_abs, sign_mask);
+    f32x4_mul(
+        f32x4_mul(f32x4_splat(0.5), x),
+        f32x4_add(f32x4_splat(1.0), erf_v),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn geglu_row_wasm(gate_in: &[f32], up_in: &[f32], dst: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    let gp = gate_in.as_ptr();
+    let up = up_in.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut k = 0usize;
+    while k + 4 <= n {
+        let g = gelu_f32x4_wasm(v128_load(gp.add(k) as *const v128));
+        let u = v128_load(up.add(k) as *const v128);
+        v128_store(dp.add(k) as *mut v128, f32x4_mul(g, u));
+        k += 4;
+    }
+    while k < n {
+        *dp.add(k) = gelu_exact(*gp.add(k)) * *up.add(k);
+        k += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+#[inline]
+unsafe fn geglu_row_wasm(gate_in: &[f32], up_in: &[f32], dst: &mut [f32]) {
+    for k in 0..dst.len() {
+        *dst.get_unchecked_mut(k) = gelu_exact(*gate_in.get_unchecked(k)) * *up_in.get_unchecked(k);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn softmax_inplace_wasm(scores: &mut [f32], mx: f32) {
+    use core::arch::wasm32::*;
+    let n = scores.len();
+    let sp = scores.as_mut_ptr();
+    let vmx = f32x4_splat(mx);
+    let mut vsum = f32x4_splat(0.0);
+    let mut j = 0usize;
+    while j + 4 <= n {
+        let ex = fast_exp_f32x4_wasm(f32x4_sub(v128_load(sp.add(j) as *const v128), vmx));
+        v128_store(sp.add(j) as *mut v128, ex);
+        vsum = f32x4_add(vsum, ex);
+        j += 4;
+    }
+    let mut denom = f32x4_extract_lane::<0>(vsum)
+        + f32x4_extract_lane::<1>(vsum)
+        + f32x4_extract_lane::<2>(vsum)
+        + f32x4_extract_lane::<3>(vsum);
+    while j < n {
+        let ex = (*sp.add(j) - mx).exp();
+        *sp.add(j) = ex;
+        denom += ex;
+        j += 1;
+    }
+    let inv = 1.0 / denom;
+    let vinv = f32x4_splat(inv);
+    j = 0;
+    while j + 4 <= n {
+        let v = v128_load(sp.add(j) as *const v128);
+        v128_store(sp.add(j) as *mut v128, f32x4_mul(v, vinv));
+        j += 4;
+    }
+    while j < n {
+        *sp.add(j) *= inv;
+        j += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+#[inline]
+unsafe fn softmax_inplace_wasm(scores: &mut [f32], mx: f32) {
+    let mut denom = 0.0f32;
+    for s in scores.iter_mut() {
+        let ex = (*s - mx).exp();
+        *s = ex;
+        denom += ex;
+    }
+    let inv = 1.0 / denom;
+    for s in scores.iter_mut() {
+        *s *= inv;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_f32_wasm(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut s0 = f32x4_splat(0.0);
+    let mut s1 = f32x4_splat(0.0);
+    let mut s2 = f32x4_splat(0.0);
+    let mut s3 = f32x4_splat(0.0);
+    let mut k = 0usize;
+    while k + 16 <= n {
+        s0 = f32x4_add(
+            s0,
+            f32x4_mul(
+                v128_load(ap.add(k) as *const v128),
+                v128_load(bp.add(k) as *const v128),
+            ),
+        );
+        s1 = f32x4_add(
+            s1,
+            f32x4_mul(
+                v128_load(ap.add(k + 4) as *const v128),
+                v128_load(bp.add(k + 4) as *const v128),
+            ),
+        );
+        s2 = f32x4_add(
+            s2,
+            f32x4_mul(
+                v128_load(ap.add(k + 8) as *const v128),
+                v128_load(bp.add(k + 8) as *const v128),
+            ),
+        );
+        s3 = f32x4_add(
+            s3,
+            f32x4_mul(
+                v128_load(ap.add(k + 12) as *const v128),
+                v128_load(bp.add(k + 12) as *const v128),
+            ),
+        );
+        k += 16;
+    }
+    let mut s = f32x4_add(f32x4_add(s0, s1), f32x4_add(s2, s3));
+    while k + 4 <= n {
+        s = f32x4_add(
+            s,
+            f32x4_mul(
+                v128_load(ap.add(k) as *const v128),
+                v128_load(bp.add(k) as *const v128),
+            ),
+        );
+        k += 4;
+    }
+    let mut acc = f32x4_extract_lane::<0>(s)
+        + f32x4_extract_lane::<1>(s)
+        + f32x4_extract_lane::<2>(s)
+        + f32x4_extract_lane::<3>(s);
+    while k < n {
+        acc += *ap.add(k) * *bp.add(k);
+        k += 1;
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+#[inline]
+unsafe fn dot_f32_wasm(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for k in 0..a.len() {
+        acc += *a.get_unchecked(k) * *b.get_unchecked(k);
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn axpy_f32_wasm(dst: &mut [f32], src: &[f32], w: f32) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vw = f32x4_splat(w);
+    let mut k = 0usize;
+    while k + 16 <= n {
+        let d0 = v128_load(dp.add(k) as *const v128);
+        let d1 = v128_load(dp.add(k + 4) as *const v128);
+        let d2 = v128_load(dp.add(k + 8) as *const v128);
+        let d3 = v128_load(dp.add(k + 12) as *const v128);
+        v128_store(
+            dp.add(k) as *mut v128,
+            f32x4_add(d0, f32x4_mul(vw, v128_load(sp.add(k) as *const v128))),
+        );
+        v128_store(
+            dp.add(k + 4) as *mut v128,
+            f32x4_add(d1, f32x4_mul(vw, v128_load(sp.add(k + 4) as *const v128))),
+        );
+        v128_store(
+            dp.add(k + 8) as *mut v128,
+            f32x4_add(d2, f32x4_mul(vw, v128_load(sp.add(k + 8) as *const v128))),
+        );
+        v128_store(
+            dp.add(k + 12) as *mut v128,
+            f32x4_add(d3, f32x4_mul(vw, v128_load(sp.add(k + 12) as *const v128))),
+        );
+        k += 16;
+    }
+    while k + 4 <= n {
+        let d0 = v128_load(dp.add(k) as *const v128);
+        v128_store(
+            dp.add(k) as *mut v128,
+            f32x4_add(d0, f32x4_mul(vw, v128_load(sp.add(k) as *const v128))),
+        );
+        k += 4;
+    }
+    while k < n {
+        *dp.add(k) += w * *sp.add(k);
+        k += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+#[inline]
+unsafe fn axpy_f32_wasm(dst: &mut [f32], src: &[f32], w: f32) {
+    for k in 0..dst.len() {
+        *dst.get_unchecked_mut(k) += w * *src.get_unchecked(k);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn add_inplace_wasm(dst: &mut [f32], src: &[f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut k = 0usize;
+    while k + 16 <= n {
+        v128_store(
+            dp.add(k) as *mut v128,
+            f32x4_add(
+                v128_load(dp.add(k) as *const v128),
+                v128_load(sp.add(k) as *const v128),
+            ),
+        );
+        v128_store(
+            dp.add(k + 4) as *mut v128,
+            f32x4_add(
+                v128_load(dp.add(k + 4) as *const v128),
+                v128_load(sp.add(k + 4) as *const v128),
+            ),
+        );
+        v128_store(
+            dp.add(k + 8) as *mut v128,
+            f32x4_add(
+                v128_load(dp.add(k + 8) as *const v128),
+                v128_load(sp.add(k + 8) as *const v128),
+            ),
+        );
+        v128_store(
+            dp.add(k + 12) as *mut v128,
+            f32x4_add(
+                v128_load(dp.add(k + 12) as *const v128),
+                v128_load(sp.add(k + 12) as *const v128),
+            ),
+        );
+        k += 16;
+    }
+    while k + 4 <= n {
+        v128_store(
+            dp.add(k) as *mut v128,
+            f32x4_add(
+                v128_load(dp.add(k) as *const v128),
+                v128_load(sp.add(k) as *const v128),
+            ),
+        );
+        k += 4;
+    }
+    while k < n {
+        *dp.add(k) += *sp.add(k);
+        k += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+#[inline]
+unsafe fn add_inplace_wasm(dst: &mut [f32], src: &[f32]) {
+    for (hv, &pv) in dst.iter_mut().zip(src) {
+        *hv += pv;
+    }
+}
+
+/// Transpoe 4 linhas Q8_0 (`o0..o0+4`) ja dequantizadas em FP32 no layout `[k][4]`
+/// (4 floats contiguos por passo `k`) para o microkernel outer-product 4x8 em L1.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+#[inline]
+unsafe fn unpack_4rows_q8_f32_panel_simd128(
+    quants: &[i8],
+    scales: &[u16],
+    o0: usize,
+    cols: usize,
+    bpr: usize,
+    panel: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let q0 = quants.as_ptr().add(o0 * cols);
+    let q1 = q0.add(cols);
+    let q2 = q1.add(cols);
+    let q3 = q2.add(cols);
+    let s0 = scales.as_ptr().add(o0 * bpr);
+    let s1 = s0.add(bpr);
+    let s2 = s1.add(bpr);
+    let s3 = s2.add(bpr);
+    let dst = panel.as_mut_ptr();
+
+    for b in 0..bpr {
+        let vs0 = f32x4_splat(f16_to_f32_local(*s0.add(b)));
+        let vs1 = f32x4_splat(f16_to_f32_local(*s1.add(b)));
+        let vs2 = f32x4_splat(f16_to_f32_local(*s2.add(b)));
+        let vs3 = f32x4_splat(f16_to_f32_local(*s3.add(b)));
+        let off = b * BLOCK_SIZE;
+
+        for half in 0..2 {
+            let h_off = off + half * 16;
+            let b0 = v128_load(q0.add(h_off) as *const v128);
+            let b1 = v128_load(q1.add(h_off) as *const v128);
+            let b2 = v128_load(q2.add(h_off) as *const v128);
+            let b3 = v128_load(q3.add(h_off) as *const v128);
+
+            let h0 = [i16x8_extend_low_i8x16(b0), i16x8_extend_high_i8x16(b0)];
+            let h1 = [i16x8_extend_low_i8x16(b1), i16x8_extend_high_i8x16(b1)];
+            let h2 = [i16x8_extend_low_i8x16(b2), i16x8_extend_high_i8x16(b2)];
+            let h3 = [i16x8_extend_low_i8x16(b3), i16x8_extend_high_i8x16(b3)];
+
+            for q_idx in 0..2 {
+                let r0_lo = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(h0[q_idx])), vs0);
+                let r1_lo = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(h1[q_idx])), vs1);
+                let r2_lo = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(h2[q_idx])), vs2);
+                let r3_lo = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(h3[q_idx])), vs3);
+                // Transpoe 4x4 (r0..r3) -> 4 vetores [k+0..k+3] com [o0, o1, o2, o3]
+                let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0_lo, r1_lo);
+                let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0_lo, r1_lo);
+                let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2_lo, r3_lo);
+                let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2_lo, r3_lo);
+                let k_base = (h_off + q_idx * 8) * 4;
+                v128_store(
+                    dst.add(k_base) as *mut v128,
+                    i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+                );
+                v128_store(
+                    dst.add(k_base + 4) as *mut v128,
+                    i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+                );
+                v128_store(
+                    dst.add(k_base + 8) as *mut v128,
+                    i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+                );
+                v128_store(
+                    dst.add(k_base + 12) as *mut v128,
+                    i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+                );
+
+                let r0_hi = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(h0[q_idx])), vs0);
+                let r1_hi = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(h1[q_idx])), vs1);
+                let r2_hi = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(h2[q_idx])), vs2);
+                let r3_hi = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(h3[q_idx])), vs3);
+                let u0 = i32x4_shuffle::<0, 4, 1, 5>(r0_hi, r1_hi);
+                let u1 = i32x4_shuffle::<2, 6, 3, 7>(r0_hi, r1_hi);
+                let u2 = i32x4_shuffle::<0, 4, 1, 5>(r2_hi, r3_hi);
+                let u3 = i32x4_shuffle::<2, 6, 3, 7>(r2_hi, r3_hi);
+                let k_base2 = k_base + 16;
+                v128_store(
+                    dst.add(k_base2) as *mut v128,
+                    i32x4_shuffle::<0, 1, 4, 5>(u0, u2),
+                );
+                v128_store(
+                    dst.add(k_base2 + 4) as *mut v128,
+                    i32x4_shuffle::<2, 3, 6, 7>(u0, u2),
+                );
+                v128_store(
+                    dst.add(k_base2 + 8) as *mut v128,
+                    i32x4_shuffle::<0, 1, 4, 5>(u1, u3),
+                );
+                v128_store(
+                    dst.add(k_base2 + 12) as *mut v128,
+                    i32x4_shuffle::<2, 3, 6, 7>(u1, u3),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+#[inline]
+unsafe fn unpack_4rows_q4_f32_panel_simd128(
+    packed: &[u8],
+    scales: &[u16],
+    o0: usize,
+    cols: usize,
+    bpr: usize,
+    panel: &mut [f32],
+) {
+    let half_cols = cols / 2;
+    let dst = panel.as_mut_ptr();
+    for b in 0..bpr {
+        let s = [
+            f16_to_f32_local(*scales.get_unchecked(o0 * bpr + b)),
+            f16_to_f32_local(*scales.get_unchecked((o0 + 1) * bpr + b)),
+            f16_to_f32_local(*scales.get_unchecked((o0 + 2) * bpr + b)),
+            f16_to_f32_local(*scales.get_unchecked((o0 + 3) * bpr + b)),
+        ];
+        let p_off = b * (BLOCK_SIZE / 2);
+        let k_off = b * BLOCK_SIZE;
+        for ri in 0..4 {
+            let rp = packed.as_ptr().add((o0 + ri) * half_cols + p_off);
+            let sr = s[ri];
+            for j in 0..(BLOCK_SIZE / 2) {
+                let byte = *rp.add(j);
+                let lo = ((byte & 0x0f) as i32 - 8) as f32 * sr;
+                let hi = (((byte >> 4) & 0x0f) as i32 - 8) as f32 * sr;
+                *dst.add((k_off + 2 * j) * 4 + ri) = lo;
+                *dst.add((k_off + 2 * j + 1) * 4 + ri) = hi;
+            }
+        }
+    }
+}
+
+/// Microkernel outer-product 4 tokens x 8 linhas de saida em f32x4:
+/// zero shuffle, zero reducao por bloco, zero quantizacao de ativacoes,
+/// 12 registradores v128 ativos (zero spill em x86-64 e ARM64).
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+#[inline]
+unsafe fn gemm_f32_4x8_panel_simd128(
+    x: &[f32],
+    panel_a: &[f32],
+    panel_b: &[f32],
+    r0: usize,
+    tm: usize,
+    rows: usize,
+    cols: usize,
+    o0: usize,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let xp_base = x.as_ptr().add(r0 * cols);
+    let wpa_base = panel_a.as_ptr();
+    let wpb_base = panel_b.as_ptr();
+    let op = out.as_mut_ptr();
+
+    let mut r = 0usize;
+    while r + 4 <= tm {
+        let x0 = xp_base.add(r * cols);
+        let x1 = x0.add(cols);
+        let x2 = x1.add(cols);
+        let x3 = x2.add(cols);
+        let mut a0 = f32x4_splat(0.0);
+        let mut b0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut b1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut b2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        let mut b3 = f32x4_splat(0.0);
+
+        let mut k = 0usize;
+        let mut wpa = wpa_base;
+        let mut wpb = wpb_base;
+        while k + 4 <= cols {
+            for u in 0..4 {
+                let vwa = v128_load(wpa.add(u * 4) as *const v128);
+                let vwb = v128_load(wpb.add(u * 4) as *const v128);
+                let s0 = f32x4_splat(*x0.add(k + u));
+                let s1 = f32x4_splat(*x1.add(k + u));
+                let s2 = f32x4_splat(*x2.add(k + u));
+                let s3 = f32x4_splat(*x3.add(k + u));
+                a0 = f32x4_add(a0, f32x4_mul(s0, vwa));
+                b0 = f32x4_add(b0, f32x4_mul(s0, vwb));
+                a1 = f32x4_add(a1, f32x4_mul(s1, vwa));
+                b1 = f32x4_add(b1, f32x4_mul(s1, vwb));
+                a2 = f32x4_add(a2, f32x4_mul(s2, vwa));
+                b2 = f32x4_add(b2, f32x4_mul(s2, vwb));
+                a3 = f32x4_add(a3, f32x4_mul(s3, vwa));
+                b3 = f32x4_add(b3, f32x4_mul(s3, vwb));
+            }
+            wpa = wpa.add(16);
+            wpb = wpb.add(16);
+            k += 4;
+        }
+        while k < cols {
+            let vwa = v128_load(wpa as *const v128);
+            let vwb = v128_load(wpb as *const v128);
+            let s0 = f32x4_splat(*x0.add(k));
+            let s1 = f32x4_splat(*x1.add(k));
+            let s2 = f32x4_splat(*x2.add(k));
+            let s3 = f32x4_splat(*x3.add(k));
+            a0 = f32x4_add(a0, f32x4_mul(s0, vwa));
+            b0 = f32x4_add(b0, f32x4_mul(s0, vwb));
+            a1 = f32x4_add(a1, f32x4_mul(s1, vwa));
+            b1 = f32x4_add(b1, f32x4_mul(s1, vwb));
+            a2 = f32x4_add(a2, f32x4_mul(s2, vwa));
+            b2 = f32x4_add(b2, f32x4_mul(s2, vwb));
+            a3 = f32x4_add(a3, f32x4_mul(s3, vwa));
+            b3 = f32x4_add(b3, f32x4_mul(s3, vwb));
+            wpa = wpa.add(4);
+            wpb = wpb.add(4);
+            k += 1;
+        }
+
+        let ob = (r0 + r) * rows + o0;
+        v128_store(op.add(ob) as *mut v128, a0);
+        v128_store(op.add(ob + 4) as *mut v128, b0);
+        v128_store(op.add(ob + rows) as *mut v128, a1);
+        v128_store(op.add(ob + rows + 4) as *mut v128, b1);
+        v128_store(op.add(ob + 2 * rows) as *mut v128, a2);
+        v128_store(op.add(ob + 2 * rows + 4) as *mut v128, b2);
+        v128_store(op.add(ob + 3 * rows) as *mut v128, a3);
+        v128_store(op.add(ob + 3 * rows + 4) as *mut v128, b3);
+        r += 4;
+    }
+
+    while r < tm {
+        let xr = xp_base.add(r * cols);
+        let mut a0 = f32x4_splat(0.0);
+        let mut b0 = f32x4_splat(0.0);
+        let mut k = 0usize;
+        let mut wpa = wpa_base;
+        let mut wpb = wpb_base;
+        while k < cols {
+            let s0 = f32x4_splat(*xr.add(k));
+            a0 = f32x4_add(a0, f32x4_mul(s0, v128_load(wpa as *const v128)));
+            b0 = f32x4_add(b0, f32x4_mul(s0, v128_load(wpb as *const v128)));
+            wpa = wpa.add(4);
+            wpb = wpb.add(4);
+            k += 1;
+        }
+        let ob = (r0 + r) * rows + o0;
+        v128_store(op.add(ob) as *mut v128, a0);
+        v128_store(op.add(ob + 4) as *mut v128, b0);
+        r += 1;
+    }
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+#[inline]
+unsafe fn gemm_f32_4x4_panel_simd128(
+    x: &[f32],
+    panel_a: &[f32],
+    r0: usize,
+    tm: usize,
+    rows: usize,
+    cols: usize,
+    o0: usize,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let xp_base = x.as_ptr().add(r0 * cols);
+    let wpa_base = panel_a.as_ptr();
+    let op = out.as_mut_ptr();
+
+    for r in 0..tm {
+        let xr = xp_base.add(r * cols);
+        let mut a0 = f32x4_splat(0.0);
+        let mut k = 0usize;
+        let mut wpa = wpa_base;
+        while k < cols {
+            let s0 = f32x4_splat(*xr.add(k));
+            a0 = f32x4_add(a0, f32x4_mul(s0, v128_load(wpa as *const v128)));
+            wpa = wpa.add(4);
+            k += 1;
+        }
+        v128_store(op.add((r0 + r) * rows + o0) as *mut v128, a0);
+    }
+}
+
+/// Quantiza um tile de ativacoes FP32 por bloco de 32 elementos em inteiros nao-negativos
+/// de 7 bits `x_u7 = clamp(round(x / d), -63, 63) + 64` em `[1..127]` (`bit 7 == 0`).
+/// A restricao estrita `[1..127]` garante semantica bit-identica entre ARM64 (`sdot`) e
+/// x86-64 (`vpdpbusd`) no opcode `i32x4.relaxed_dot_i8x16_i7x16_add_s`.
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+#[inline]
+unsafe fn quantize_tile_u7_relaxed(
+    x: &[f32],
+    tile_r0: usize,
+    tm: usize,
+    cols: usize,
+    bpr: usize,
+    tile_u7: &mut [u8],
+    tile_s: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let vmin = f32x4_splat(-63.0);
+    let vmax = f32x4_splat(63.0);
+    let voff = i32x4_splat(64);
+    let xp_base = x.as_ptr().add(tile_r0 * cols);
+    let qp_base = tile_u7.as_mut_ptr();
+    let sp_base = tile_s.as_mut_ptr();
+
+    for r in 0..tm {
+        let xr = xp_base.add(r * cols);
+        let qr = qp_base.add(r * cols);
+        let sr = sp_base.add(r * bpr);
+        for b in 0..bpr {
+            let off = b * BLOCK_SIZE;
+            let xb = xr.add(off);
+            let v0 = v128_load(xb as *const v128);
+            let v1 = v128_load(xb.add(4) as *const v128);
+            let v2 = v128_load(xb.add(8) as *const v128);
+            let v3 = v128_load(xb.add(12) as *const v128);
+            let v4 = v128_load(xb.add(16) as *const v128);
+            let v5 = v128_load(xb.add(20) as *const v128);
+            let v6 = v128_load(xb.add(24) as *const v128);
+            let v7 = v128_load(xb.add(28) as *const v128);
+
+            let m01 = f32x4_max(f32x4_abs(v0), f32x4_abs(v1));
+            let m23 = f32x4_max(f32x4_abs(v2), f32x4_abs(v3));
+            let m45 = f32x4_max(f32x4_abs(v4), f32x4_abs(v5));
+            let m67 = f32x4_max(f32x4_abs(v6), f32x4_abs(v7));
+            let m = f32x4_max(f32x4_max(m01, m23), f32x4_max(m45, m67));
+            let max_abs = f32x4_extract_lane::<0>(m)
+                .max(f32x4_extract_lane::<1>(m))
+                .max(f32x4_extract_lane::<2>(m))
+                .max(f32x4_extract_lane::<3>(m));
+
+            let d = max_abs * (1.0 / 63.0);
+            let (d_safe, inv) = if d.is_finite() && d > 1e-30 {
+                (d, 1.0 / d)
+            } else {
+                (0.0, 0.0)
+            };
+            *sr.add(b) = d_safe;
+            let vinv = f32x4_splat(inv);
+
+            let q0 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v0, vinv)),
+                ))),
+                voff,
+            );
+            let q1 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v1, vinv)),
+                ))),
+                voff,
+            );
+            let q2 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v2, vinv)),
+                ))),
+                voff,
+            );
+            let q3 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v3, vinv)),
+                ))),
+                voff,
+            );
+            let q4 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v4, vinv)),
+                ))),
+                voff,
+            );
+            let q5 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v5, vinv)),
+                ))),
+                voff,
+            );
+            let q6 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v6, vinv)),
+                ))),
+                voff,
+            );
+            let q7 = i32x4_add(
+                i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                    vmin,
+                    f32x4_min(vmax, f32x4_mul(v7, vinv)),
+                ))),
+                voff,
+            );
+
+            let p0 = u8x16_narrow_i16x8(i16x8_narrow_i32x4(q0, q1), i16x8_narrow_i32x4(q2, q3));
+            let p1 = u8x16_narrow_i16x8(i16x8_narrow_i32x4(q4, q5), i16x8_narrow_i32x4(q6, q7));
+            let qb = qr.add(off);
+            v128_store(qb as *mut v128, p0);
+            v128_store(qb.add(16) as *mut v128, p1);
+        }
+    }
+}
+
+/// Microkernel 2 tokens x 4 linhas de saida usando instrucao de hardware
+/// `i32x4_relaxed_dot_i8x16_i7x16_add` (`sdot` ARM64 / `vpdpbusd` x86-64: 16 MACs INT8/instr)
+/// + `f32x4_relaxed_madd` (FMA), mantendo 16 registradores v128 ativos sem spill.
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+#[inline]
+unsafe fn gemm_q8_u7_2x4_relaxed_simd(
+    tile_u7: &[u8],
+    tile_s: &[f32],
+    quants_p4: &[i8],
+    scales_p4: &[f32],
+    neg64_wsum_p4: &[i32],
+    tile_r0: usize,
+    tm: usize,
+    rows: usize,
+    cols: usize,
+    bpr: usize,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let n_panels = rows / 4;
+    let qp = tile_u7.as_ptr();
+    let sp = tile_s.as_ptr();
+    let wp_all = quants_p4.as_ptr();
+    let ws_all = scales_p4.as_ptr();
+    let wsum_all = neg64_wsum_p4.as_ptr();
+    let op = out.as_mut_ptr();
+    let zero_i32 = i32x4_splat(0);
+
+    for p in 0..n_panels {
+        let o0 = p * 4;
+        let wp_panel = wp_all.add(p * bpr * 128);
+        let ws_panel = ws_all.add(p * bpr * 4);
+        let wsum_panel = wsum_all.add(p * bpr * 4);
+
+        let mut r = 0usize;
+        while r + 2 <= tm {
+            let mut x0 = qp.add(r * cols);
+            let mut x1 = x0.add(cols);
+            let s0_row = sp.add(r * bpr);
+            let s1_row = s0_row.add(bpr);
+            let mut wp = wp_panel;
+            let mut acc0 = f32x4_splat(0.0);
+            let mut acc1 = f32x4_splat(0.0);
+
+            for b in 0..bpr {
+                let x0a = v128_load(x0 as *const v128);
+                let x0b = v128_load(x0.add(16) as *const v128);
+                let x1a = v128_load(x1 as *const v128);
+                let x1b = v128_load(x1.add(16) as *const v128);
+
+                let w0a = v128_load(wp as *const v128);
+                let w0b = v128_load(wp.add(16) as *const v128);
+                let a0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w0b,
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w0a, x0a, zero_i32),
+                );
+                let b0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w0b,
+                    x1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w0a, x1a, zero_i32),
+                );
+
+                let w1a = v128_load(wp.add(32) as *const v128);
+                let w1b = v128_load(wp.add(48) as *const v128);
+                let a1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w1b,
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w1a, x0a, zero_i32),
+                );
+                let b1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w1b,
+                    x1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w1a, x1a, zero_i32),
+                );
+
+                let w2a = v128_load(wp.add(64) as *const v128);
+                let w2b = v128_load(wp.add(80) as *const v128);
+                let a2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w2b,
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w2a, x0a, zero_i32),
+                );
+                let b2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w2b,
+                    x1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w2a, x1a, zero_i32),
+                );
+
+                let w3a = v128_load(wp.add(96) as *const v128);
+                let w3b = v128_load(wp.add(112) as *const v128);
+                let a3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w3b,
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w3a, x0a, zero_i32),
+                );
+                let b3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    w3b,
+                    x1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(w3a, x1a, zero_i32),
+                );
+
+                x0 = x0.add(BLOCK_SIZE);
+                x1 = x1.add(BLOCK_SIZE);
+                wp = wp.add(128);
+
+                let vws = v128_load(ws_panel.add(b * 4) as *const v128);
+                let vneg = v128_load(wsum_panel.add(b * 4) as *const v128);
+
+                let ta0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a0, a1),
+                    i32x4_shuffle::<2, 3, 6, 7>(a0, a1),
+                );
+                let ta1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a2, a3),
+                    i32x4_shuffle::<2, 3, 6, 7>(a2, a3),
+                );
+                let da = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(ta0, ta1),
+                        i32x4_shuffle::<1, 3, 5, 7>(ta0, ta1),
+                    ),
+                    vneg,
+                );
+                acc0 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(da),
+                    f32x4_mul(vws, f32x4_splat(*s0_row.add(b))),
+                    acc0,
+                );
+
+                let tb0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(b0, b1),
+                    i32x4_shuffle::<2, 3, 6, 7>(b0, b1),
+                );
+                let tb1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(b2, b3),
+                    i32x4_shuffle::<2, 3, 6, 7>(b2, b3),
+                );
+                let db = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(tb0, tb1),
+                        i32x4_shuffle::<1, 3, 5, 7>(tb0, tb1),
+                    ),
+                    vneg,
+                );
+                acc1 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(db),
+                    f32x4_mul(vws, f32x4_splat(*s1_row.add(b))),
+                    acc1,
+                );
+            }
+
+            let ob = (tile_r0 + r) * rows + o0;
+            v128_store(op.add(ob) as *mut v128, acc0);
+            v128_store(op.add(ob + rows) as *mut v128, acc1);
+            r += 2;
+        }
+
+        if r < tm {
+            let mut x0 = qp.add(r * cols);
+            let s0_row = sp.add(r * bpr);
+            let mut wp = wp_panel;
+            let mut acc0 = f32x4_splat(0.0);
+            for b in 0..bpr {
+                let x0a = v128_load(x0 as *const v128);
+                let x0b = v128_load(x0.add(16) as *const v128);
+                let a0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    v128_load(wp.add(16) as *const v128),
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(v128_load(wp as *const v128), x0a, zero_i32),
+                );
+                let a1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    v128_load(wp.add(48) as *const v128),
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        v128_load(wp.add(32) as *const v128),
+                        x0a,
+                        zero_i32,
+                    ),
+                );
+                let a2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    v128_load(wp.add(80) as *const v128),
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        v128_load(wp.add(64) as *const v128),
+                        x0a,
+                        zero_i32,
+                    ),
+                );
+                let a3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    v128_load(wp.add(112) as *const v128),
+                    x0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        v128_load(wp.add(96) as *const v128),
+                        x0a,
+                        zero_i32,
+                    ),
+                );
+                x0 = x0.add(BLOCK_SIZE);
+                wp = wp.add(128);
+                let vws = v128_load(ws_panel.add(b * 4) as *const v128);
+                let vneg = v128_load(wsum_panel.add(b * 4) as *const v128);
+                let ta0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a0, a1),
+                    i32x4_shuffle::<2, 3, 6, 7>(a0, a1),
+                );
+                let ta1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a2, a3),
+                    i32x4_shuffle::<2, 3, 6, 7>(a2, a3),
+                );
+                let da = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(ta0, ta1),
+                        i32x4_shuffle::<1, 3, 5, 7>(ta0, ta1),
+                    ),
+                    vneg,
+                );
+                acc0 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(da),
+                    f32x4_mul(vws, f32x4_splat(*s0_row.add(b))),
+                    acc0,
+                );
+            }
+            v128_store(op.add((tile_r0 + r) * rows + o0) as *mut v128, acc0);
+        }
+    }
+}
+
+/// Quantiza ativacoes FP32 em 8 bits completos signed `i8 [-127..+127]` (identico ao
+/// `ActQ8` do runtime nativo CPU) e pre-calcula `-8 * sum(x_i8)` por bloco de 32 elementos
+/// para o microkernel Q4_0 (`w_u4 in [0..15]`, zero perda de precisao de ativacao!).
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+#[inline]
+unsafe fn quantize_tile_i8_relaxed(
+    x: &[f32],
+    tile_r0: usize,
+    tm: usize,
+    cols: usize,
+    bpr: usize,
+    tile_i8: &mut [u8],
+    tile_s: &mut [f32],
+    tile_neg8_xsum: &mut [i32],
+) {
+    use core::arch::wasm32::*;
+    let vmin = f32x4_splat(-127.0);
+    let vmax = f32x4_splat(127.0);
+    let xp_base = x.as_ptr().add(tile_r0 * cols);
+    let qp_base = tile_i8.as_mut_ptr();
+    let sp_base = tile_s.as_mut_ptr();
+    let np_base = tile_neg8_xsum.as_mut_ptr();
+
+    for r in 0..tm {
+        let xr = xp_base.add(r * cols);
+        let qr = qp_base.add(r * cols);
+        let sr = sp_base.add(r * bpr);
+        let nr = np_base.add(r * bpr);
+        for b in 0..bpr {
+            let off = b * BLOCK_SIZE;
+            let xb = xr.add(off);
+            let v0 = v128_load(xb as *const v128);
+            let v1 = v128_load(xb.add(4) as *const v128);
+            let v2 = v128_load(xb.add(8) as *const v128);
+            let v3 = v128_load(xb.add(12) as *const v128);
+            let v4 = v128_load(xb.add(16) as *const v128);
+            let v5 = v128_load(xb.add(20) as *const v128);
+            let v6 = v128_load(xb.add(24) as *const v128);
+            let v7 = v128_load(xb.add(28) as *const v128);
+
+            let m01 = f32x4_max(f32x4_abs(v0), f32x4_abs(v1));
+            let m23 = f32x4_max(f32x4_abs(v2), f32x4_abs(v3));
+            let m45 = f32x4_max(f32x4_abs(v4), f32x4_abs(v5));
+            let m67 = f32x4_max(f32x4_abs(v6), f32x4_abs(v7));
+            let m = f32x4_max(f32x4_max(m01, m23), f32x4_max(m45, m67));
+            let max_abs = f32x4_extract_lane::<0>(m)
+                .max(f32x4_extract_lane::<1>(m))
+                .max(f32x4_extract_lane::<2>(m))
+                .max(f32x4_extract_lane::<3>(m));
+
+            let d = max_abs * (1.0 / 127.0);
+            let (d_safe, inv) = if d.is_finite() && d > 1e-30 {
+                (d, 1.0 / d)
+            } else {
+                (0.0, 0.0)
+            };
+            *sr.add(b) = d_safe;
+            let vinv = f32x4_splat(inv);
+
+            let q0 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v0, vinv)),
+            )));
+            let q1 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v1, vinv)),
+            )));
+            let q2 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v2, vinv)),
+            )));
+            let q3 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v3, vinv)),
+            )));
+            let q4 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v4, vinv)),
+            )));
+            let q5 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v5, vinv)),
+            )));
+            let q6 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v6, vinv)),
+            )));
+            let q7 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_max(
+                vmin,
+                f32x4_min(vmax, f32x4_mul(v7, vinv)),
+            )));
+
+            let s01 = i32x4_add(q0, q1);
+            let s23 = i32x4_add(q2, q3);
+            let s45 = i32x4_add(q4, q5);
+            let s67 = i32x4_add(q6, q7);
+            let sv = i32x4_add(i32x4_add(s01, s23), i32x4_add(s45, s67));
+            let xsum = i32x4_extract_lane::<0>(sv)
+                + i32x4_extract_lane::<1>(sv)
+                + i32x4_extract_lane::<2>(sv)
+                + i32x4_extract_lane::<3>(sv);
+            *nr.add(b) = -8 * xsum;
+
+            let p0 = i8x16_narrow_i16x8(i16x8_narrow_i32x4(q0, q1), i16x8_narrow_i32x4(q2, q3));
+            let p1 = i8x16_narrow_i16x8(i16x8_narrow_i32x4(q4, q5), i16x8_narrow_i32x4(q6, q7));
+            let qb = qr.add(off);
+            v128_store(qb as *mut v128, p0);
+            v128_store(qb.add(16) as *mut v128, p1);
+        }
+    }
+}
+
+/// Microkernel 2x4 hardware `sdot`/`vpdpbusd` para Q4_0 com ativacoes 8 bits completas
+/// (`x_i8` em `[-127..+127]` como operando `i8x16`, pesos `w_u4` em `[0..15]` como `i7x16`).
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+#[inline]
+unsafe fn gemm_q4_i8_2x4_relaxed_simd(
+    tile_i8: &[u8],
+    tile_s: &[f32],
+    tile_neg8_xsum: &[i32],
+    w_u4_p4: &[u8],
+    scales_p4: &[f32],
+    tile_r0: usize,
+    tm: usize,
+    rows: usize,
+    cols: usize,
+    bpr: usize,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let n_panels = rows / 4;
+    let qp = tile_i8.as_ptr();
+    let sp = tile_s.as_ptr();
+    let np = tile_neg8_xsum.as_ptr();
+    let wp_all = w_u4_p4.as_ptr();
+    let ws_all = scales_p4.as_ptr();
+    let op = out.as_mut_ptr();
+    let zero_i32 = i32x4_splat(0);
+
+    for p in 0..n_panels {
+        let o0 = p * 4;
+        let wp_panel = wp_all.add(p * bpr * 128);
+        let ws_panel = ws_all.add(p * bpr * 4);
+
+        let mut r = 0usize;
+        while r + 2 <= tm {
+            let mut x0 = qp.add(r * cols);
+            let mut x1 = x0.add(cols);
+            let s0_row = sp.add(r * bpr);
+            let s1_row = s0_row.add(bpr);
+            let n0_row = np.add(r * bpr);
+            let n1_row = n0_row.add(bpr);
+            let mut wp = wp_panel;
+            let mut acc0 = f32x4_splat(0.0);
+            let mut acc1 = f32x4_splat(0.0);
+
+            for b in 0..bpr {
+                let x0a = v128_load(x0 as *const v128);
+                let x0b = v128_load(x0.add(16) as *const v128);
+                let x1a = v128_load(x1 as *const v128);
+                let x1b = v128_load(x1.add(16) as *const v128);
+
+                let w0a = v128_load(wp as *const v128);
+                let w0b = v128_load(wp.add(16) as *const v128);
+                let a0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    w0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x0a, w0a, zero_i32),
+                );
+                let b0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x1b,
+                    w0b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x1a, w0a, zero_i32),
+                );
+
+                let w1a = v128_load(wp.add(32) as *const v128);
+                let w1b = v128_load(wp.add(48) as *const v128);
+                let a1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    w1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x0a, w1a, zero_i32),
+                );
+                let b1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x1b,
+                    w1b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x1a, w1a, zero_i32),
+                );
+
+                let w2a = v128_load(wp.add(64) as *const v128);
+                let w2b = v128_load(wp.add(80) as *const v128);
+                let a2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    w2b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x0a, w2a, zero_i32),
+                );
+                let b2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x1b,
+                    w2b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x1a, w2a, zero_i32),
+                );
+
+                let w3a = v128_load(wp.add(96) as *const v128);
+                let w3b = v128_load(wp.add(112) as *const v128);
+                let a3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    w3b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x0a, w3a, zero_i32),
+                );
+                let b3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x1b,
+                    w3b,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x1a, w3a, zero_i32),
+                );
+
+                x0 = x0.add(BLOCK_SIZE);
+                x1 = x1.add(BLOCK_SIZE);
+                wp = wp.add(128);
+
+                let vws = v128_load(ws_panel.add(b * 4) as *const v128);
+
+                let ta0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a0, a1),
+                    i32x4_shuffle::<2, 3, 6, 7>(a0, a1),
+                );
+                let ta1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a2, a3),
+                    i32x4_shuffle::<2, 3, 6, 7>(a2, a3),
+                );
+                let da = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(ta0, ta1),
+                        i32x4_shuffle::<1, 3, 5, 7>(ta0, ta1),
+                    ),
+                    i32x4_splat(*n0_row.add(b)),
+                );
+                acc0 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(da),
+                    f32x4_mul(vws, f32x4_splat(*s0_row.add(b))),
+                    acc0,
+                );
+
+                let tb0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(b0, b1),
+                    i32x4_shuffle::<2, 3, 6, 7>(b0, b1),
+                );
+                let tb1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(b2, b3),
+                    i32x4_shuffle::<2, 3, 6, 7>(b2, b3),
+                );
+                let db = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(tb0, tb1),
+                        i32x4_shuffle::<1, 3, 5, 7>(tb0, tb1),
+                    ),
+                    i32x4_splat(*n1_row.add(b)),
+                );
+                acc1 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(db),
+                    f32x4_mul(vws, f32x4_splat(*s1_row.add(b))),
+                    acc1,
+                );
+            }
+
+            let ob = (tile_r0 + r) * rows + o0;
+            v128_store(op.add(ob) as *mut v128, acc0);
+            v128_store(op.add(ob + rows) as *mut v128, acc1);
+            r += 2;
+        }
+
+        if r < tm {
+            let mut x0 = qp.add(r * cols);
+            let s0_row = sp.add(r * bpr);
+            let n0_row = np.add(r * bpr);
+            let mut wp = wp_panel;
+            let mut acc0 = f32x4_splat(0.0);
+            for b in 0..bpr {
+                let x0a = v128_load(x0 as *const v128);
+                let x0b = v128_load(x0.add(16) as *const v128);
+                let a0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    v128_load(wp.add(16) as *const v128),
+                    i32x4_relaxed_dot_i8x16_i7x16_add(x0a, v128_load(wp as *const v128), zero_i32),
+                );
+                let a1 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    v128_load(wp.add(48) as *const v128),
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        x0a,
+                        v128_load(wp.add(32) as *const v128),
+                        zero_i32,
+                    ),
+                );
+                let a2 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    v128_load(wp.add(80) as *const v128),
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        x0a,
+                        v128_load(wp.add(64) as *const v128),
+                        zero_i32,
+                    ),
+                );
+                let a3 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    x0b,
+                    v128_load(wp.add(112) as *const v128),
+                    i32x4_relaxed_dot_i8x16_i7x16_add(
+                        x0a,
+                        v128_load(wp.add(96) as *const v128),
+                        zero_i32,
+                    ),
+                );
+                x0 = x0.add(BLOCK_SIZE);
+                wp = wp.add(128);
+                let vws = v128_load(ws_panel.add(b * 4) as *const v128);
+                let ta0 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a0, a1),
+                    i32x4_shuffle::<2, 3, 6, 7>(a0, a1),
+                );
+                let ta1 = i32x4_add(
+                    i32x4_shuffle::<0, 1, 4, 5>(a2, a3),
+                    i32x4_shuffle::<2, 3, 6, 7>(a2, a3),
+                );
+                let da = i32x4_add(
+                    i32x4_add(
+                        i32x4_shuffle::<0, 2, 4, 6>(ta0, ta1),
+                        i32x4_shuffle::<1, 3, 5, 7>(ta0, ta1),
+                    ),
+                    i32x4_splat(*n0_row.add(b)),
+                );
+                acc0 = f32x4_relaxed_madd(
+                    f32x4_convert_i32x4(da),
+                    f32x4_mul(vws, f32x4_splat(*s0_row.add(b))),
+                    acc0,
+                );
+            }
+            v128_store(op.add((tile_r0 + r) * rows + o0) as *mut v128, acc0);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn linear_wasm(x: &[f32], mat: &LinearMat, out: &mut [f32], scratch: &mut WasmLinearScratch) {
     match mat {
         LinearMat::F32 { data, rows, cols } => {
             let m = x.len() / *cols;
@@ -650,64 +2220,129 @@ fn linear_wasm(x: &[f32], mat: &LinearMat, out: &mut [f32]) {
                 let or = &mut out[r * *rows..(r + 1) * *rows];
                 for o in 0..*rows {
                     let wr = &data[o * *cols..(o + 1) * *cols];
-                    let mut acc = 0.0f32;
-                    for k in 0..*cols {
-                        acc += xr[k] * wr[k];
-                    }
-                    or[o] = acc;
+                    // SAFETY: xr e wr tem exatamente `cols` elementos.
+                    or[o] = unsafe { dot_f32_wasm(xr, wr) };
                 }
             }
         }
+        #[cfg(target_feature = "relaxed-simd")]
         LinearMat::Q8Wasm {
-            quants,
-            scales,
+            quants_p4,
+            scales_p4,
+            neg64_wsum_p4,
+            quants_tail,
+            scales_tail,
             rows,
             cols,
         } => {
             let m = x.len() / *cols;
             let bpr = *cols / BLOCK_SIZE;
-            for r in 0..m {
-                let xr = &x[r * *cols..(r + 1) * *cols];
-                let or = &mut out[r * *rows..(r + 1) * *rows];
-                for o in 0..*rows {
-                    let sb = o * bpr;
-                    let qb = o * *cols;
+            let mut tile_r0 = 0usize;
+            while tile_r0 < m {
+                let tm = (m - tile_r0).min(WASM_MR_TILE);
+                // SAFETY: `scratch.tile_u7/tile_s` suportam `WASM_MR_TILE * cols` e `quants_p4`
+                // contem `(rows / 4) * bpr` blocos completos de 128 bytes.
+                unsafe {
+                    quantize_tile_u7_relaxed(
+                        x,
+                        tile_r0,
+                        tm,
+                        *cols,
+                        bpr,
+                        &mut scratch.tile_u7,
+                        &mut scratch.tile_s,
+                    );
+                    gemm_q8_u7_2x4_relaxed_simd(
+                        &scratch.tile_u7,
+                        &scratch.tile_s,
+                        quants_p4,
+                        scales_p4,
+                        neg64_wsum_p4,
+                        tile_r0,
+                        tm,
+                        *rows,
+                        *cols,
+                        bpr,
+                        out,
+                    );
+                }
+                tile_r0 += WASM_MR_TILE;
+            }
+            let base_o = (*rows / 4) * 4;
+            for (ti, o) in (base_o..*rows).enumerate() {
+                let sb = ti * bpr;
+                let qb = ti * *cols;
+                for r in 0..m {
+                    let xr = &x[r * *cols..(r + 1) * *cols];
                     let mut acc = 0.0f32;
                     for b in 0..bpr {
-                        let s = f16_to_f32_local(scales[sb + b]);
+                        let s = f16_to_f32_local(scales_tail[sb + b]);
                         let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
-                        let wb = &quants[qb + b * BLOCK_SIZE..qb + (b + 1) * BLOCK_SIZE];
+                        let wb = &quants_tail[qb + b * BLOCK_SIZE..qb + (b + 1) * BLOCK_SIZE];
                         let mut sub = 0.0f32;
                         for k in 0..BLOCK_SIZE {
                             sub += xb[k] * f32::from(wb[k]);
                         }
                         acc += sub * s;
                     }
-                    or[o] = acc;
+                    out[r * *rows + o] = acc;
                 }
             }
         }
+        #[cfg(target_feature = "relaxed-simd")]
         LinearMat::Q4Wasm {
-            packed,
-            scales,
+            w_u4_p4,
+            scales_p4,
+            packed_tail,
+            scales_tail,
             rows,
             cols,
         } => {
             let m = x.len() / *cols;
             let bpr = *cols / BLOCK_SIZE;
+            let mut tile_r0 = 0usize;
+            while tile_r0 < m {
+                let tm = (m - tile_r0).min(WASM_MR_TILE);
+                unsafe {
+                    quantize_tile_i8_relaxed(
+                        x,
+                        tile_r0,
+                        tm,
+                        *cols,
+                        bpr,
+                        &mut scratch.tile_u7,
+                        &mut scratch.tile_s,
+                        &mut scratch.tile_neg8_xsum,
+                    );
+                    gemm_q4_i8_2x4_relaxed_simd(
+                        &scratch.tile_u7,
+                        &scratch.tile_s,
+                        &scratch.tile_neg8_xsum,
+                        w_u4_p4,
+                        scales_p4,
+                        tile_r0,
+                        tm,
+                        *rows,
+                        *cols,
+                        bpr,
+                        out,
+                    );
+                }
+                tile_r0 += WASM_MR_TILE;
+            }
+            let base_o = (*rows / 4) * 4;
             let half_cols = *cols / 2;
-            for r in 0..m {
-                let xr = &x[r * *cols..(r + 1) * *cols];
-                let or = &mut out[r * *rows..(r + 1) * *rows];
-                for o in 0..*rows {
-                    let sb = o * bpr;
-                    let pb = o * half_cols;
+            for (ti, o) in (base_o..*rows).enumerate() {
+                let sb = ti * bpr;
+                let pb = ti * half_cols;
+                for r in 0..m {
+                    let xr = &x[r * *cols..(r + 1) * *cols];
                     let mut acc = 0.0f32;
                     for b in 0..bpr {
-                        let s = f16_to_f32_local(scales[sb + b]);
+                        let s = f16_to_f32_local(scales_tail[sb + b]);
                         let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
-                        let wb =
-                            &packed[pb + b * (BLOCK_SIZE / 2)..pb + (b + 1) * (BLOCK_SIZE / 2)];
+                        let wb = &packed_tail
+                            [pb + b * (BLOCK_SIZE / 2)..pb + (b + 1) * (BLOCK_SIZE / 2)];
                         let mut sub = 0.0f32;
                         for k in 0..(BLOCK_SIZE / 2) {
                             let byte = wb[k];
@@ -717,7 +2352,253 @@ fn linear_wasm(x: &[f32], mat: &LinearMat, out: &mut [f32]) {
                         }
                         acc += sub * s;
                     }
-                    or[o] = acc;
+                    out[r * *rows + o] = acc;
+                }
+            }
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        LinearMat::Q8Wasm {
+            quants,
+            scales,
+            rows,
+            cols,
+        } => {
+            let m = x.len() / *cols;
+            let bpr = *cols / BLOCK_SIZE;
+            #[cfg(target_feature = "simd128")]
+            {
+                let mut o = 0usize;
+                while o + 8 <= *rows {
+                    // SAFETY: `scratch.w_panel_a/b` tem tamanho >= cols * 4 e o + 8 <= rows.
+                    unsafe {
+                        unpack_4rows_q8_f32_panel_simd128(
+                            quants,
+                            scales,
+                            o,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_a,
+                        );
+                        unpack_4rows_q8_f32_panel_simd128(
+                            quants,
+                            scales,
+                            o + 4,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_b,
+                        );
+                        let mut r0 = 0usize;
+                        while r0 < m {
+                            let tm = (m - r0).min(WASM_MR_TILE);
+                            gemm_f32_4x8_panel_simd128(
+                                x,
+                                &scratch.w_panel_a,
+                                &scratch.w_panel_b,
+                                r0,
+                                tm,
+                                *rows,
+                                *cols,
+                                o,
+                                out,
+                            );
+                            r0 += WASM_MR_TILE;
+                        }
+                    }
+                    o += 8;
+                }
+                while o + 4 <= *rows {
+                    unsafe {
+                        unpack_4rows_q8_f32_panel_simd128(
+                            quants,
+                            scales,
+                            o,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_a,
+                        );
+                        gemm_f32_4x4_panel_simd128(
+                            x,
+                            &scratch.w_panel_a,
+                            0,
+                            m,
+                            *rows,
+                            *cols,
+                            o,
+                            out,
+                        );
+                    }
+                    o += 4;
+                }
+                while o < *rows {
+                    let sb = o * bpr;
+                    let qb = o * *cols;
+                    for r in 0..m {
+                        let xr = &x[r * *cols..(r + 1) * *cols];
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let s = f16_to_f32_local(scales[sb + b]);
+                            let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
+                            let wb = &quants[qb + b * BLOCK_SIZE..qb + (b + 1) * BLOCK_SIZE];
+                            let mut sub = 0.0f32;
+                            for k in 0..BLOCK_SIZE {
+                                sub += xb[k] * f32::from(wb[k]);
+                            }
+                            acc += sub * s;
+                        }
+                        out[r * *rows + o] = acc;
+                    }
+                    o += 1;
+                }
+            }
+            #[cfg(not(target_feature = "simd128"))]
+            {
+                let _ = scratch;
+                for r in 0..m {
+                    let xr = &x[r * *cols..(r + 1) * *cols];
+                    let or = &mut out[r * *rows..(r + 1) * *rows];
+                    for o in 0..*rows {
+                        let sb = o * bpr;
+                        let qb = o * *cols;
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let s = f16_to_f32_local(scales[sb + b]);
+                            let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
+                            let wb = &quants[qb + b * BLOCK_SIZE..qb + (b + 1) * BLOCK_SIZE];
+                            let mut sub = 0.0f32;
+                            for k in 0..BLOCK_SIZE {
+                                sub += xb[k] * f32::from(wb[k]);
+                            }
+                            acc += sub * s;
+                        }
+                        or[o] = acc;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        LinearMat::Q4Wasm {
+            packed,
+            scales,
+            rows,
+            cols,
+        } => {
+            let m = x.len() / *cols;
+            let bpr = *cols / BLOCK_SIZE;
+            #[cfg(target_feature = "simd128")]
+            {
+                let mut o = 0usize;
+                while o + 8 <= *rows {
+                    unsafe {
+                        unpack_4rows_q4_f32_panel_simd128(
+                            packed,
+                            scales,
+                            o,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_a,
+                        );
+                        unpack_4rows_q4_f32_panel_simd128(
+                            packed,
+                            scales,
+                            o + 4,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_b,
+                        );
+                        let mut r0 = 0usize;
+                        while r0 < m {
+                            let tm = (m - r0).min(WASM_MR_TILE);
+                            gemm_f32_4x8_panel_simd128(
+                                x,
+                                &scratch.w_panel_a,
+                                &scratch.w_panel_b,
+                                r0,
+                                tm,
+                                *rows,
+                                *cols,
+                                o,
+                                out,
+                            );
+                            r0 += WASM_MR_TILE;
+                        }
+                    }
+                    o += 8;
+                }
+                while o + 4 <= *rows {
+                    unsafe {
+                        unpack_4rows_q4_f32_panel_simd128(
+                            packed,
+                            scales,
+                            o,
+                            *cols,
+                            bpr,
+                            &mut scratch.w_panel_a,
+                        );
+                        gemm_f32_4x4_panel_simd128(
+                            x,
+                            &scratch.w_panel_a,
+                            0,
+                            m,
+                            *rows,
+                            *cols,
+                            o,
+                            out,
+                        );
+                    }
+                    o += 4;
+                }
+                while o < *rows {
+                    let sb = o * bpr;
+                    let pb = o * (*cols / 2);
+                    for r in 0..m {
+                        let xr = &x[r * *cols..(r + 1) * *cols];
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let s = f16_to_f32_local(scales[sb + b]);
+                            let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
+                            let wb =
+                                &packed[pb + b * (BLOCK_SIZE / 2)..pb + (b + 1) * (BLOCK_SIZE / 2)];
+                            let mut sub = 0.0f32;
+                            for k in 0..(BLOCK_SIZE / 2) {
+                                let byte = wb[k];
+                                let lo = ((byte & 0x0f) as i32 - 8) as f32;
+                                let hi = (((byte >> 4) & 0x0f) as i32 - 8) as f32;
+                                sub += xb[2 * k] * lo + xb[2 * k + 1] * hi;
+                            }
+                            acc += sub * s;
+                        }
+                        out[r * *rows + o] = acc;
+                    }
+                    o += 1;
+                }
+            }
+            #[cfg(not(target_feature = "simd128"))]
+            {
+                let _ = scratch;
+                let half_cols = *cols / 2;
+                for r in 0..m {
+                    let xr = &x[r * *cols..(r + 1) * *cols];
+                    let or = &mut out[r * *rows..(r + 1) * *rows];
+                    for o in 0..*rows {
+                        let sb = o * bpr;
+                        let pb = o * half_cols;
+                        let mut acc = 0.0f32;
+                        for b in 0..bpr {
+                            let s = f16_to_f32_local(scales[sb + b]);
+                            let xb = &xr[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
+                            let wb =
+                                &packed[pb + b * (BLOCK_SIZE / 2)..pb + (b + 1) * (BLOCK_SIZE / 2)];
+                            let mut sub = 0.0f32;
+                            for k in 0..(BLOCK_SIZE / 2) {
+                                let byte = wb[k];
+                                let lo = ((byte & 0x0f) as i32 - 8) as f32;
+                                let hi = (((byte >> 4) & 0x0f) as i32 - 8) as f32;
+                                sub += xb[2 * k] * lo + xb[2 * k + 1] * hi;
+                            }
+                            acc += sub * s;
+                        }
+                        or[o] = acc;
+                    }
                 }
             }
         }
@@ -1086,6 +2967,7 @@ impl RedactModel {
             let half = hd / 2;
             let scale = (hd as f32).sqrt().recip();
             let mut scores = vec![0.0f32; t];
+            let mut linear_scratch = WasmLinearScratch::new(ffn.max(h_dim));
 
             for (i, layer) in self.layers.iter().enumerate() {
                 let attn_in: &[f32] = if let Some(ref norm_w) = layer.attn_norm {
@@ -1094,7 +2976,7 @@ impl RedactModel {
                 } else {
                     &h
                 };
-                linear_wasm(attn_in, &layer.wqkv, &mut qkv);
+                linear_wasm(attn_in, &layer.wqkv, &mut qkv, &mut linear_scratch);
 
                 // RoPE + transposicao head-major
                 let global = self.cfg.is_global_layer(i);
@@ -1136,52 +3018,40 @@ impl RedactModel {
                         let mut mx = f32::NEG_INFINITY;
                         for j in j0..j1 {
                             let kj = &k_hm[hbase + j * hd..hbase + (j + 1) * hd];
-                            let mut dot = 0.0f32;
-                            for k in 0..hd {
-                                dot += qr[k] * kj[k];
-                            }
-                            let sc = dot * scale;
+                            // SAFETY: qr e kj tem exatamente `hd` elementos.
+                            let sc = unsafe { dot_f32_wasm(qr, kj) } * scale;
                             scores[j] = sc;
                             if sc > mx {
                                 mx = sc;
                             }
                         }
-                        let mut denom = 0.0f32;
-                        for j in j0..j1 {
-                            let ex = (scores[j] - mx).exp();
-                            scores[j] = ex;
-                            denom += ex;
-                        }
-                        let inv_d = 1.0 / denom;
+                        // SAFETY: faixa [j0..j1] esta dentro de `scores` (`len == t`).
+                        unsafe { softmax_inplace_wasm(&mut scores[j0..j1], mx) };
                         let dst = &mut attn_out[r * h_dim + hd_i * hd..r * h_dim + (hd_i + 1) * hd];
                         for j in j0..j1 {
-                            let w = scores[j] * inv_d;
+                            let w = scores[j];
                             let vj = &v_hm[hbase + j * hd..hbase + (j + 1) * hd];
-                            for k in 0..hd {
-                                dst[k] += w * vj[k];
-                            }
+                            // SAFETY: dst e vj tem exatamente `hd` elementos.
+                            unsafe { axpy_f32_wasm(dst, vj, w) };
                         }
                     }
                 }
 
-                linear_wasm(&attn_out, &layer.wo_attn, &mut proj);
-                for (hv, &pv) in h.iter_mut().zip(&proj) {
-                    *hv += pv;
-                }
+                linear_wasm(&attn_out, &layer.wo_attn, &mut proj, &mut linear_scratch);
+                // SAFETY: h e proj tem o mesmo comprimento `t * h_dim`.
+                unsafe { add_inplace_wasm(&mut h, &proj) };
 
                 layer_norm_no_bias_rows(&h, &layer.mlp_norm, self.cfg.norm_eps, &mut xn);
-                linear_wasm(&xn, &layer.wi_mlp, &mut wgu);
+                linear_wasm(&xn, &layer.wi_mlp, &mut wgu, &mut linear_scratch);
                 for r in 0..t {
                     let row = &wgu[r * 2 * ffn..(r + 1) * 2 * ffn];
                     let dst = &mut gate[r * ffn..(r + 1) * ffn];
-                    for k in 0..ffn {
-                        dst[k] = gelu_exact(row[k]) * row[ffn + k];
-                    }
+                    // SAFETY: fatias tem exatamente `ffn` elementos.
+                    unsafe { geglu_row_wasm(&row[..ffn], &row[ffn..], dst) };
                 }
-                linear_wasm(&gate, &layer.wo_mlp, &mut proj);
-                for (hv, &pv) in h.iter_mut().zip(&proj) {
-                    *hv += pv;
-                }
+                linear_wasm(&gate, &layer.wo_mlp, &mut proj, &mut linear_scratch);
+                // SAFETY: h e proj tem o mesmo comprimento `t * h_dim`.
+                unsafe { add_inplace_wasm(&mut h, &proj) };
             }
 
             layer_norm_no_bias_rows(&h, &self.final_norm, self.cfg.norm_eps, &mut xn);
@@ -1191,11 +3061,8 @@ impl RedactModel {
                 let er = &mut emissions[r * nt..(r + 1) * nt];
                 for o in 0..nt {
                     let wr = &self.cls_weight[o * h_dim..(o + 1) * h_dim];
-                    let mut acc = self.cls_bias[o];
-                    for k in 0..h_dim {
-                        acc += xr[k] * wr[k];
-                    }
-                    er[o] = acc;
+                    // SAFETY: xr e wr tem exatamente `h_dim` elementos.
+                    er[o] = self.cls_bias[o] + unsafe { dot_f32_wasm(xr, wr) };
                 }
             }
             Ok(emissions)

@@ -77,12 +77,28 @@ with AtlanticoRedactModel("./tatui-1-pii") as model:
 | Apple M3 (`arm64`, 4 threads) | `17,6–19,8 MiB` | `1,6 µs` (`600 mil docs/s`) | `24,6 µs` (`40 mil docs/s`) | `1,16 milhão docs/s` | — |
 | Windows Server 2025, AMD EPYC 7763 (`x86_64`, 2 threads) | `17,9 MiB` | `6,7 µs` (`149 mil docs/s`) | `44,1 µs` (`21 mil docs/s`) | `330 mil docs/s` | `2,5 µs` (`388 mil consultas/s`) |
 
-### Tatuí-1 (proteção de dados pessoais, 4 threads em Apple Silicon)
+### Tatuí-1 (proteção de dados pessoais)
+
+**Na CPU nativa (4 threads em Apple Silicon, `Q8_0`):**
 
 | tipo de entrada | tempo típico (mediana) | 95% dos casos até | velocidade média |
 |---|---:|---:|---:|
 | Mensagens curtas de aplicativo (português e espanhol) | `21–22 ms` | `34–36 ms` | `43–44 msgs/s` |
 | Documentos completos (português e espanhol) | `39–41 ms` | `179–662 ms` | `8–17 docs/s` |
+
+**No navegador via WebAssembly (`v0.1.2` dual-build automático, `Tatuí-1 Q8_0`, Apple Silicon / Node v22):**
+
+| tamanho do texto | `v0.1.1` (escalar, 1 thread) | `atlantico.wasm` (`simd128`, universal / Safari iOS 16.4+) | `atlantico-relaxed.wasm` (`relaxed-simd`, Chrome/Edge/Firefox 146+) | ganho máximo |
+|---|---:|---:|---:|---:|
+| `78` caracteres (mensagem curta) | `1.101 ms` | `94 ms` (`11,7×`) | **`42 ms`** (`26,0×`) | **`26×`** |
+| `264` caracteres (nota breve) | `3.064 ms` | `255 ms` (`12,0×`) | **`125 ms`** (`24,6×`) | **`25×`** |
+| `765` caracteres (documento médio) | `9.265 ms` | `763 ms` (`12,1×`) | **`411 ms`** (`22,6×`) | **`23×`** |
+| `1.310` caracteres (~1 página) | `16.274 ms` | `1.366 ms` (`11,9×`) | **`785 ms`** (`20,7×`) | **`21×`** |
+| `38.928` caracteres (~39k, 4 Workers por blocos) | `~483 s` (1 thread) | `14,00 s` (`~34×`) | **`8,61 s`** (`~56×`) | **`~56×`** |
+
+- **Seleção automática sem configuração:** o carregador [`examples/atlantico_wasm.mjs`](examples/atlantico_wasm.mjs) valida em `< 0,1 ms` (via `WebAssembly.validate`) os dois opcodes de `relaxed-simd` usados pelo kernel: navegadores com suporte (Chrome 114+, Edge 114+, Firefox 146+, Electron, Node 20+ e Safari 27.3+) baixam `atlantico-relaxed.wasm`; Safari/iOS 16.4–27.2 e navegadores sem `relaxed-simd` caem automaticamente para `atlantico.wasm` (`simd128`), testado diretamente no motor JavaScriptCore do Safari (`1.385 ms` em `1.310` chars, `24/24` idêntico ao nativo).
+- **Memória e carga:** `127,0 MiB` (`atlantico.wasm`) / `135,9 MiB` (`atlantico-relaxed.wasm`) estáveis em `Q8_0` (`71,8 MiB` / `96,1 MiB` em `Q4_0`) e carregamento em `~114–143 ms`. Em celulares ou PCs mais modestos, a latência absoluta acompanha o desempenho single-core da CPU do aparelho, preservando o ganho relativo sobre a `v0.1.1`.
+- **Documentos longos sem `SharedArrayBuffer`:** veja o padrão de divisão segura por blocos com múltiplos Web Workers em [`examples/wasm_redact_workers.mjs`](examples/wasm_redact_workers.mjs) (sem necessidade de cabeçalhos `COOP`/`COEP`).
 
 ## Formas de integração
 
@@ -92,7 +108,7 @@ with AtlanticoRedactModel("./tatui-1-pii") as model:
   - Embeddings e busca: `atlantico_load_ex`, `atlantico_embed_sparse`, `atlantico_embed_batch`.
   - Proteção de dados pessoais (Tatuí-1): `atlantico_redact_load`, `atlantico_redact_free`, `atlantico_redact_json`, `atlantico_redact_det_json`, `atlantico_redact_weight_bytes`, `atlantico_redact_tokenize`, `atlantico_redact_forward`.
 - **Python (`python/atlantico.py`):** sem dependências externas, expondo `AtlanticoModel` e `AtlanticoRedactModel`.
-- **Navegador via WebAssembly (`src/wasm.rs`):** arquivo único autocontido (`497,6 KiB` bruto / `200,9 KiB` compactado em gzip, zero dependências externas e `18` funções exportadas) capaz de rodar Amborê-1, Pititinga-1 e Tatuí-1 localmente no navegador com resultado idêntico ao binário nativo.
+- **Navegador via WebAssembly (`src/wasm.rs`):** distribuição dual-build autocontida (`0` dependências externas, `18` funções exportadas): `atlantico.wasm` (`simd128` universal, `546,4 KiB` / `218,5 KiB` gzip) e `atlantico-relaxed.wasm` (`relaxed-simd` hardware `sdot`/`vpdpbusd`, `549,5 KiB` / `219,8 KiB` gzip), com seleção automática via [`examples/atlantico_wasm.mjs`](examples/atlantico_wasm.mjs) capaz de rodar Amborê-1, Pititinga-1 e Tatuí-1 localmente no navegador.
 
 Exemplo de servidor HTTP local com o Pititinga-1:
 
@@ -109,8 +125,12 @@ curl -s http://127.0.0.1:8080/v1/embeddings \
 # Binário nativo (linha de comando + biblioteca C)
 cargo build --release --bin atlantico --lib
 
-# Módulo WebAssembly para navegador (com instruções vetoriais SIMD)
+# Módulo WebAssembly universal (SIMD128: Chrome, Edge, Firefox, Safari/iOS 16.4+)
 RUSTFLAGS="-C target-feature=+simd128" cargo build \
+  --target wasm32-unknown-unknown --profile wasm-release --lib
+
+# Módulo WebAssembly acelerado (Relaxed SIMD: hardware sdot/vpdpbusd em Chrome/Edge/Firefox 146+)
+RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build \
   --target wasm32-unknown-unknown --profile wasm-release --lib
 ```
 

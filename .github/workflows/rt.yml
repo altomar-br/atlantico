@@ -36,6 +36,26 @@ jobs:
         run: |
           cargo build --lib
           cargo check --examples
+      - name: WebAssembly dual-build check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown
+          RUSTFLAGS="-C target-feature=+simd128 -D warnings" cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+          cp target/wasm32-unknown-unknown/wasm-release/atlantico.wasm target/atlantico-simd128.wasm
+          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -D warnings" cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+          cp target/wasm32-unknown-unknown/wasm-release/atlantico.wasm target/atlantico-relaxed.wasm
+          node -e '
+            const fs = require("fs");
+            for (const f of ["target/atlantico-simd128.wasm", "target/atlantico-relaxed.wasm"]) {
+              const b = fs.readFileSync(f);
+              const m = new WebAssembly.Module(b);
+              const imps = WebAssembly.Module.imports(m).length;
+              const exps = WebAssembly.Module.exports(m).length;
+              if (imps !== 0 || exps !== 18) throw new Error(`${f}: imports=${imps} exports=${exps}`);
+              console.log(`OK ${f}: ${b.length} B, 0 imports, ${exps} exports`);
+            }
+          '
       - name: C ABI smoke (Linux)
         if: runner.os == 'Linux'
         run: |
